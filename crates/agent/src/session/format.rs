@@ -84,31 +84,6 @@ pub struct ToolDisplayRecord {
     pub task_header: Option<String>,
 }
 
-impl ToolDisplayRecord {
-    pub(crate) fn is_empty(&self) -> bool {
-        let Self {
-            output,
-            background_task_id,
-            duration_ms,
-            read_source,
-            file_created,
-            diff_stats,
-            spill_path,
-            bash_status,
-            task_header,
-        } = self;
-        output.is_none()
-            && background_task_id.is_none()
-            && duration_ms.is_none()
-            && read_source.is_none()
-            && file_created.is_none()
-            && diff_stats.is_none()
-            && spill_path.is_none()
-            && bash_status.is_none()
-            && task_header.is_none()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MessageDisplay {

@@ -13,12 +13,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    McpError, McpServerDiscovery, McpTool,
-    client::Connection,
-    config::{self, Configuration, Entry, ServerConfig},
-    result::{
-        DiscoveryRequest, DiscoveryResult, ReconnectSender, ServerContract, SharedServerSlot, ToolContract,
-    },
+    McpError,
+    client::{Connection, RunningConnection},
+    config::{self, Configuration, Entry, ServerConfig, ValidatedServer},
+    result::{DiscoveredServer, DiscoveryRequest, DiscoveryResult, ReconnectSender},
 };
 
 type Reply<T> = oneshot::Sender<Result<T, McpError>>;
@@ -64,18 +62,14 @@ enum Status {
     #[default]
     Idle,
     Connecting,
-    Connected(Weak<Connection>, Vec<McpToolInfo>),
+    Connected(Weak<Connection>, Arc<[McpToolInfo]>),
     Failed(String),
 }
 
 struct Slot {
-    config: ServerConfig,
+    config: Arc<ServerConfig>,
     status: watch::Receiver<Status>,
     requests: ReconnectSender,
-    shutdown: SlotShutdown,
-}
-
-struct SlotShutdown {
     cancel: CancellationToken,
     closed: CancellationToken,
 }
@@ -85,6 +79,23 @@ impl Slot {
         let (reply, response) = oneshot::channel();
         let _ = self.requests.send((signal, reply));
         response
+    }
+
+    fn connection_state(&self) -> McpConnectionState {
+        match &*self.status.borrow() {
+            Status::Idle => McpConnectionState::NotConnected,
+            Status::Connecting => McpConnectionState::Connecting,
+            Status::Connected(connection, tools) => {
+                if connection.upgrade().is_some_and(|connection| !connection.is_closed()) {
+                    McpConnectionState::Connected { tools: tools.to_vec() }
+                } else {
+                    McpConnectionState::Failed {
+                        error: "连接已断开，下次执行任务时会重新连接。".into(),
+                    }
+                }
+            }
+            Status::Failed(error) => McpConnectionState::Failed { error: error.clone() },
+        }
     }
 }
 
@@ -98,7 +109,7 @@ struct SlotKey {
 pub(super) struct McpActor {
     slots: BTreeMap<SlotKey, Slot>,
     // Reconnects must wait for a preceding retirement even if it came from a config edit.
-    closing: BTreeMap<SlotKey, Vec<SlotShutdown>>,
+    closing: BTreeMap<SlotKey, Vec<CancellationToken>>,
     workers: JoinSet<()>,
     epoch: ConfigEpoch,
 }
@@ -117,17 +128,14 @@ impl McpActor {
                     if let Some(Err(error)) = result {
                         tracing::warn!(%error, "MCP connection worker failed");
                     }
-                    actor.closing.retain(|_, slots| {
-                        slots.retain(|slot| !slot.closed.is_cancelled());
-                        !slots.is_empty()
+                    actor.closing.retain(|_, pending| {
+                        pending.retain(|closed| !closed.is_cancelled());
+                        !pending.is_empty()
                     });
                 }
             }
         };
         for slot in actor.slots.values() {
-            slot.shutdown.cancel.cancel();
-        }
-        for slot in actor.closing.values().flatten() {
             slot.cancel.cancel();
         }
         while actor.workers.join_next().await.is_some() {}
@@ -143,9 +151,9 @@ impl McpActor {
                 let _ = reply.send(result);
             }
             Command::State(workspace, id, reply) => {
-                let result = read(home).await.and_then(|mut config| {
-                    let entry = config.servers.remove(&id).ok_or_else(McpError::not_found)?;
-                    Ok(self.state(workspace, &id, &entry))
+                let result = read(home).await.and_then(|config| {
+                    let entry = config.servers.get(&id).ok_or_else(McpError::not_found)?;
+                    Ok(self.state(workspace, &id, entry))
                 });
                 let _ = reply.send(result);
             }
@@ -155,8 +163,9 @@ impl McpActor {
                 let result = tokio::task::spawn_blocking(move || {
                     let mut config = config::read(&home)?;
                     if let Some(server) = server {
-                        let resolved = config::resolve_reuse(config.servers.get(&updated_id), server)?;
-                        resolved.validate(&updated_id)?;
+                        let previous = config.servers.get(&updated_id);
+                        let resolved =
+                            server.validate(&updated_id, config::Credentials::Submitted { previous })?;
                         config.servers.insert(updated_id, Entry::Valid(resolved));
                     } else {
                         config.servers.remove(&updated_id).ok_or_else(McpError::not_found)?;
@@ -167,10 +176,7 @@ impl McpActor {
                 .await
                 .expect("MCP configuration worker completes")
                 .map(|config| {
-                    self.retire_where(|key, slot| {
-                        key.server_id == id
-                            || config.servers.get(&key.server_id).and_then(Entry::valid) != Some(&slot.config)
-                    });
+                    self.retire_stale(&config, Some(&id));
                     self.epoch.bump();
                     self.states(&config, &workspace)
                 });
@@ -184,7 +190,7 @@ impl McpActor {
                             replies: Vec::new(),
                         };
                     }
-                    self.retire_stale(&config);
+                    self.retire_stale(&config, None);
                     let workspace = WorkspaceKey::from_path(&cwd);
                     let configured = config.servers.keys().cloned().collect();
                     let mut replies = Vec::new();
@@ -206,8 +212,7 @@ impl McpActor {
                             }
                             Entry::Invalid { error, .. } => {
                                 let (reply, response) = oneshot::channel();
-                                let _ = reply
-                                    .send(Err((server_id, McpError::new(format!("MCP 配置无效：{error}")))));
+                                let _ = reply.send(Err((server_id, error)));
                                 replies.push(response);
                             }
                         }
@@ -223,16 +228,14 @@ impl McpActor {
                     }
                     let server = match config.servers.get(&id) {
                         Some(Entry::Valid(server)) => server.clone(),
-                        Some(Entry::Invalid { error, .. }) => {
-                            return Err(McpError::new(format!("MCP 配置无效：{error}")));
-                        }
+                        Some(Entry::Invalid { error, .. }) => return Err(error.clone()),
                         None => return Err(McpError::not_found()),
                     };
                     let key = SlotKey {
                         workspace: WorkspaceKey::from_path(&cwd),
                         server_id: id,
                     };
-                    self.retire_stale(&config);
+                    self.retire_stale(&config, None);
                     self.retire_where(|current, _| current == &key);
                     self.epoch.bump();
                     Ok(self.slot(key, cwd, server, Status::Connecting).discover(signal))
@@ -245,11 +248,8 @@ impl McpActor {
                     .closing
                     .iter()
                     .filter(|(key, _)| key.workspace == workspace)
-                    .flat_map(|(_, slots)| slots)
-                    .map(|slot| {
-                        slot.cancel.cancel();
-                        slot.closed.clone()
-                    })
+                    .flat_map(|(_, pending)| pending)
+                    .cloned()
                     .collect();
                 let _ = reply.send(Ok(closed));
             }
@@ -257,9 +257,10 @@ impl McpActor {
         }
     }
 
-    fn retire_stale(&mut self, config: &Configuration) {
+    fn retire_stale(&mut self, config: &Configuration, edited_id: Option<&str>) {
         self.retire_where(|key, slot| {
-            config.servers.get(&key.server_id).and_then(Entry::valid) != Some(&slot.config)
+            edited_id == Some(key.server_id.as_str())
+                || config.servers.get(&key.server_id).and_then(Entry::valid) != Some(&slot.config)
         });
     }
 
@@ -267,25 +268,24 @@ impl McpActor {
         let mut retired = false;
         for (key, slot) in self.slots.extract_if(.., predicate) {
             retired = true;
-            slot.shutdown.cancel.cancel();
-            self.closing.entry(key).or_default().push(slot.shutdown);
+            slot.cancel.cancel();
+            self.closing.entry(key).or_default().push(slot.closed);
         }
         if retired {
             self.epoch.bump();
         }
     }
 
-    fn slot(&mut self, key: SlotKey, cwd: PathBuf, config: ServerConfig, initial: Status) -> &Slot {
+    fn slot(&mut self, key: SlotKey, cwd: PathBuf, server: ValidatedServer, initial: Status) -> &Slot {
         self.slots.entry(key.clone()).or_insert_with(|| {
-            let wait_for: Vec<_> =
-                self.closing.get(&key).into_iter().flatten().map(|slot| slot.closed.clone()).collect();
+            let wait_for = self.closing.get(&key).cloned().unwrap_or_default();
             let (requests, inbox) = mpsc::unbounded_channel();
             let (status_tx, status) = watch::channel(initial);
             let cancel = CancellationToken::new();
             let closed = CancellationToken::new();
             let done = closed.clone().drop_guard();
             let signal = cancel.clone();
-            let server = config.clone();
+            let config = Arc::clone(&server.config);
             let reconnect = requests.clone();
             self.workers.spawn(async move {
                 let _done = done;
@@ -300,12 +300,7 @@ impl McpActor {
                     connection_worker(key.server_id, cwd, server, inbox, reconnect, status_tx, signal).await;
                 }
             });
-            Slot {
-                config,
-                requests,
-                status,
-                shutdown: SlotShutdown { cancel, closed },
-            }
+            Slot { config, requests, status, cancel, closed }
         })
     }
 
@@ -318,28 +313,14 @@ impl McpActor {
     }
 
     fn state(&self, workspace: WorkspaceKey, id: &str, entry: &Entry) -> McpServerState {
-        let key = SlotKey { workspace, server_id: id.to_owned() };
-        let connection = if let Some(error) = entry.error() {
-            McpConnectionState::Failed {
-                error: format!("MCP 配置无效：{error}")
-            }
-        } else {
-            match self.slots.get(&key).filter(|slot| entry.valid() == Some(&slot.config)) {
-                None => McpConnectionState::NotConnected,
-                Some(slot) => match &*slot.status.borrow() {
-                    Status::Idle => McpConnectionState::NotConnected,
-                    Status::Connecting => McpConnectionState::Connecting,
-                    Status::Connected(connection, tools) => {
-                        if connection.upgrade().is_some_and(|connection| !connection.is_closed()) {
-                            McpConnectionState::Connected { tools: tools.clone() }
-                        } else {
-                            McpConnectionState::Failed {
-                                error: "连接已断开，下次执行任务时会重新连接。".into(),
-                            }
-                        }
-                    }
-                    Status::Failed(error) => McpConnectionState::Failed { error: error.clone() },
-                },
+        let connection = match entry {
+            Entry::Invalid { error, .. } => McpConnectionState::Failed { error: error.to_string() },
+            Entry::Valid(server) => {
+                let key = SlotKey { workspace, server_id: id.to_owned() };
+                self.slots
+                    .get(&key)
+                    .filter(|slot| slot.config == server.config)
+                    .map_or(McpConnectionState::NotConnected, Slot::connection_state)
             }
         };
         McpServerState { server: entry.input(id), connection }
@@ -356,149 +337,90 @@ async fn read(home: &Path) -> Result<Configuration, McpError> {
 async fn connection_worker(
     id: String,
     cwd: PathBuf,
-    config: ServerConfig,
+    config: ValidatedServer,
     mut inbox: mpsc::UnboundedReceiver<DiscoveryRequest>,
     reconnect: ReconnectSender,
     status: watch::Sender<Status>,
     cancel: CancellationToken,
 ) {
-    let mut connection: Option<Arc<Connection>> = None;
+    let mut session: Option<RunningConnection> = None;
     let mut settled = Status::Idle;
     while let Some(Some((signal, reply))) = cancel.run_until_cancelled(inbox.recv()).await {
         if signal.is_cancelled() {
             status.send_replace(settled.clone());
             continue;
         }
-        let dead = connection.as_ref().is_some_and(|current| current.is_closed());
-        if connection.is_none() || dead {
+        if session.as_ref().is_none_or(|current| current.connection.is_closed()) {
             status.send_replace(Status::Connecting);
+            close(session.take()).await;
         }
-        if dead {
-            close(connection.take()).await;
-        }
-        let reused = connection.is_some();
-        let found = Box::pin(discover(&cwd, &config, &mut connection, &cancel, &signal)).await;
+        let reused = session.is_some();
+        let found = Box::pin(discover(&id, &cwd, &config, &mut session, &reconnect, &cancel, &signal)).await;
         if cancel.is_cancelled() {
             break;
         }
         match found.filter(|_| !signal.is_cancelled()) {
             None => {
-                if !reused && connection.is_some() {
-                    close(connection.take()).await;
+                if !reused && let Some(current) = session.take() {
+                    current.close().await;
                     settled = Status::Idle;
                 }
                 status.send_replace(settled.clone());
             }
-            Some(result) => {
+            Some(Ok(server)) => {
+                let catalog = server
+                    .tools
+                    .iter()
+                    .map(|tool| McpToolInfo {
+                        name: tool.name.to_string(),
+                        description: tool.description.as_deref().unwrap_or_default().into(),
+                    })
+                    .collect();
+                settled = Status::Connected(Arc::downgrade(&server.connection), catalog);
+                status.send_replace(settled.clone());
+                let _ = reply.send(Ok(server));
+            }
+            Some(Err(error)) => {
                 let keep_live = reused
-                    && result.as_ref().is_err_and(|error| !error.is_contract_changed())
-                    && connection.as_ref().is_some_and(|current| !current.is_closed());
-                if result.is_err() && !keep_live {
-                    close(connection.take()).await;
-                }
-                let (server, current) = discovery_result(id.clone(), &connection, &reconnect, result);
+                    && !error.is_contract_changed()
+                    && session.as_ref().is_some_and(|current| !current.connection.is_closed());
                 if !keep_live {
-                    settled = current;
+                    close(session.take()).await;
+                    settled = Status::Failed(error.to_string());
                     status.send_replace(settled.clone());
                 }
-                let _ = reply.send(server);
+                tracing::warn!(server_id = %id, %error, "MCP server discovery failed");
+                let _ = reply.send(Err((id.clone(), error)));
             }
         }
     }
-    close(connection).await;
+    close(session).await;
 }
 
 async fn discover(
+    id: &str,
     cwd: &Path,
-    config: &ServerConfig,
-    connection: &mut Option<Arc<Connection>>,
+    config: &ValidatedServer,
+    session: &mut Option<RunningConnection>,
+    reconnect: &ReconnectSender,
     cancel: &CancellationToken,
     signal: &CancellationToken,
-) -> Option<Result<Vec<rmcp::model::Tool>, McpError>> {
-    if connection.is_none() {
-        let connected = match Connection::connect(cwd, config.clone(), cancel, signal).await {
-            Ok(connected) => connected,
-            Err(error) => {
-                return (!cancel.is_cancelled() && !signal.is_cancelled()).then_some(Err(error));
-            }
-        };
-        *connection = Some(Arc::new(connected));
-    }
-    let current = connection.as_ref().expect("MCP handshake installed the connection");
-    let listed = Box::pin(cancel.run_until_cancelled(signal.run_until_cancelled(current.tools()))).await??;
-    Some(listed.and_then(|mut tools| {
-        tools.sort_by(|a, b| a.name.cmp(&b.name));
-        // Lookup by name and the reconnect snapshot must agree on the same contract.
-        if tools
-            .array_windows()
-            .any(|[a, b]| a.name == b.name && tool_contract(a) != tool_contract(b))
-        {
-            return Err(McpError::contract_changed("MCP 服务器返回了定义冲突的同名工具。"));
-        }
-        Ok(tools)
-    }))
+) -> Option<Result<DiscoveredServer, McpError>> {
+    let current = match session {
+        Some(current) => current,
+        None => match Connection::connect(cwd, config, cancel, signal).await {
+            Ok(connected) => session.insert(connected),
+            Err(error) => return Some(Err(error)),
+        },
+    };
+    let connection = &current.connection;
+    let listed =
+        Box::pin(cancel.run_until_cancelled(signal.run_until_cancelled(connection.tools()))).await??;
+    Some(listed.and_then(|tools| DiscoveredServer::new(id, connection, tools, reconnect)))
 }
 
-fn read_only_of(tool: &rmcp::model::Tool) -> bool {
-    tool.annotations.as_ref().and_then(|ann| ann.read_only_hint).unwrap_or(false)
-}
-
-fn tool_contract(tool: &rmcp::model::Tool) -> ToolContract {
-    ToolContract {
-        parameters_schema: Arc::clone(&tool.input_schema),
-        read_only: read_only_of(tool),
-    }
-}
-
-fn discovery_result(
-    id: String,
-    connection: &Option<Arc<Connection>>,
-    reconnect: &ReconnectSender,
-    result: Result<Vec<rmcp::model::Tool>, McpError>,
-) -> (DiscoveryResult, Status) {
-    match result {
-        Ok(listed) => {
-            let connection = connection.as_ref().expect("successful discovery owns a connection");
-            let catalog = listed
-                .iter()
-                .map(|tool| McpToolInfo {
-                    name: tool.name.to_string(),
-                    description: tool.description.as_deref().unwrap_or_default().into(),
-                })
-                .collect();
-            let contract: ServerContract =
-                listed.iter().map(|tool| (tool.name.to_string(), tool_contract(tool))).collect();
-            let shared_slot = Arc::new(SharedServerSlot::new(id.clone(), contract, Arc::clone(connection)));
-            let tools = listed
-                .into_iter()
-                .map(|tool| {
-                    let read_only = read_only_of(&tool);
-                    McpTool::new(
-                        tool.name.into_owned(),
-                        tool.description.map(String::from).unwrap_or_default(),
-                        tool.input_schema,
-                        read_only,
-                        Arc::clone(&shared_slot),
-                        reconnect.clone(),
-                    )
-                })
-                .collect();
-            let prompt = connection.instructions().map(|text| format!("MCP server {id}:\n{text}"));
-            (
-                Ok(McpServerDiscovery { id, tools, prompt, error: None }),
-                Status::Connected(Arc::downgrade(connection), catalog),
-            )
-        }
-        Err(error) => {
-            tracing::warn!(server_id = %id, %error, "MCP server discovery failed");
-            let status = Status::Failed(error.to_string());
-            (Err((id, error)), status)
-        }
-    }
-}
-
-async fn close(connection: Option<Arc<Connection>>) {
-    if let Some(connection) = connection {
-        connection.close().await;
+async fn close(session: Option<RunningConnection>) {
+    if let Some(session) = session {
+        session.close().await;
     }
 }

@@ -80,56 +80,34 @@ const INVALID_REQUEST_OVERFLOW_PATTERNS: &[&str] = &[
     "exceeds context length",
     "exceeds the context window",
     "context window exceeded",
-    "context_length_exceeded",
-    "context_window_exceeded",
+    PROVIDER_CONTEXT_LENGTH_EXCEEDED_CODE,
+    PROVIDER_CONTEXT_WINDOW_EXCEEDED_CODE,
     "too many tokens",
 ];
-pub(crate) const MAX_PROVIDER_ERROR_DIAGNOSTIC_CHARS: usize = 256;
+const MAX_PROVIDER_ERROR_DIAGNOSTIC_CHARS: usize = 256;
 
-#[derive(Default)]
-pub(crate) struct ProviderErrorBodyFields {
-    pub(crate) code: Option<String>,
-    pub(crate) wire_type: Option<String>,
-    pub(crate) message: Option<String>,
-}
-
-pub(crate) fn provider_error_fields(error: &Value) -> ProviderErrorBodyFields {
-    let text = |field: &str| error.get(field).and_then(Value::as_str).map(str::to_string);
-    ProviderErrorBodyFields {
-        code: text("code"),
-        wire_type: text("type"),
-        message: text("message"),
-    }
-}
-
-pub(crate) fn provider_wire_facts(fields: &ProviderErrorBodyFields, api_key: &str) -> Vec<String> {
+fn provider_wire_facts(fields: &Value, api_key: &str) -> Vec<String> {
     let mut facts = Vec::new();
-    if let Some(code) = fields.code.as_deref().filter(|code| !code.is_empty()) {
-        facts.push(format!("provider_error_code={}", bounded_redacted_diagnostic(code, api_key)));
-    }
-    if let Some(wire_type) = fields.wire_type.as_deref().filter(|wire_type| !wire_type.is_empty()) {
-        facts.push(format!("provider_error_type={}", bounded_redacted_diagnostic(wire_type, api_key)));
+    for name in ["code", "type"] {
+        if let Some(value) = fields[name].as_str().filter(|value| !value.is_empty()) {
+            let detail = bounded_redacted_diagnostic(value, api_key);
+            facts.push(format!("provider_error_{name}={detail}"));
+        }
     }
     facts
 }
 
-fn parse_provider_error_body(body: &[u8]) -> ProviderErrorBodyFields {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|payload| payload.get("error").map(provider_error_fields))
-        .unwrap_or_default()
-}
-
 pub(crate) fn apply_provider_error_body(error: &mut ProviderError, body: &[u8], api_key: &str) {
-    let fields = parse_provider_error_body(body);
-    if let Some(kind) = provider_error_kind_for_fields(&fields) {
+    let payload = serde_json::from_slice::<Value>(body).unwrap_or_default();
+    let fields = &payload["error"];
+    if let Some(kind) = provider_error_kind_for_fields(fields) {
         error.kind = kind;
     }
-    let facts = provider_wire_facts(&fields, api_key);
+    let facts = provider_wire_facts(fields, api_key);
     if !facts.is_empty() {
         let _ = write!(error.message, " ({})", facts.join(", "));
     }
-    let diagnostic = match fields.message.as_deref() {
+    let diagnostic = match fields["message"].as_str() {
         Some(message) => bounded_redacted_diagnostic(message, api_key),
         None => bounded_redacted_diagnostic(&String::from_utf8_lossy(body), api_key),
     };
@@ -138,8 +116,8 @@ pub(crate) fn apply_provider_error_body(error: &mut ProviderError, body: &[u8], 
     }
 }
 
-fn provider_error_kind_for_fields(fields: &ProviderErrorBodyFields) -> Option<ModelErrorKind> {
-    match fields.code.as_deref() {
+fn provider_error_kind_for_fields(fields: &Value) -> Option<ModelErrorKind> {
+    match fields["code"].as_str() {
         Some(PROVIDER_CONTEXT_LENGTH_EXCEEDED_CODE | PROVIDER_CONTEXT_WINDOW_EXCEEDED_CODE) => {
             return Some(ModelErrorKind::ContextLengthExceeded);
         }
@@ -149,12 +127,12 @@ fn provider_error_kind_for_fields(fields: &ProviderErrorBodyFields) -> Option<Mo
         Some(PROVIDER_INSUFFICIENT_QUOTA_CODE) => return Some(ModelErrorKind::Other),
         _ => {}
     }
-    match fields.wire_type.as_deref() {
+    match fields["type"].as_str() {
         Some("rate_limit_error" | "overloaded_error" | "api_error" | "server_error") => {
             Some(ModelErrorKind::Temporary)
         }
         Some(PROVIDER_INSUFFICIENT_QUOTA_CODE) => Some(ModelErrorKind::Other),
-        Some("invalid_request_error") | None => fields.message.as_deref().and_then(|message| {
+        Some("invalid_request_error") | None => fields["message"].as_str().and_then(|message| {
             let lower = message.to_ascii_lowercase();
             INVALID_REQUEST_OVERFLOW_PATTERNS
                 .iter()
@@ -167,9 +145,8 @@ fn provider_error_kind_for_fields(fields: &ProviderErrorBodyFields) -> Option<Mo
 
 pub(crate) fn provider_error_kind_for_http_status(status: u16) -> ModelErrorKind {
     match status {
-        408 | 409 | 429 => ModelErrorKind::Temporary,
+        408 | 409 | 429 | 500..=599 => ModelErrorKind::Temporary,
         413 => ModelErrorKind::ContextLengthExceeded,
-        status if (500..=599).contains(&status) => ModelErrorKind::Temporary,
         _ => ModelErrorKind::Other,
     }
 }
@@ -200,28 +177,22 @@ pub(crate) fn bounded_provider_error_diagnostic(text: &str) -> String {
     diagnostic
 }
 
-pub(crate) fn redact_diagnostic(text: &str, api_key: &str) -> String {
+pub(crate) fn bounded_redacted_diagnostic(text: &str, api_key: &str) -> String {
     if api_key.is_empty() {
-        text.to_string()
+        bounded_provider_error_diagnostic(text)
     } else {
-        text.replace(api_key, "[redacted]")
+        bounded_provider_error_diagnostic(&text.replace(api_key, "[redacted]"))
     }
 }
 
-pub(crate) fn bounded_redacted_diagnostic(text: &str, api_key: &str) -> String {
-    let redacted = redact_diagnostic(text, api_key);
-    bounded_provider_error_diagnostic(&redacted)
-}
-
 pub(crate) fn provider_embedded_error(
-    fields: &ProviderErrorBodyFields,
+    fields: &Value,
     fallback_message: &str,
     api_key: &str,
 ) -> ProviderError {
     let kind = provider_error_kind_for_fields(fields).unwrap_or(ModelErrorKind::Other);
-    let message = fields
-        .message
-        .as_deref()
+    let message = fields["message"]
+        .as_str()
         .map(|text| bounded_redacted_diagnostic(text, api_key))
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| fallback_message.to_string());

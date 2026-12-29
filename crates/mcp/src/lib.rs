@@ -5,6 +5,7 @@ mod result;
 #[cfg(test)]
 mod tests;
 
+pub use config::is_server_id;
 pub use result::{McpDiscovery, McpError, McpServerDiscovery, McpTool, McpToolResult};
 
 use actor::{Command, McpActor, ServerFilter};
@@ -50,8 +51,7 @@ impl McpManager {
     }
 
     pub async fn save(&self, input: McpServerInput, cwd: &Path) -> Result<Vec<McpServerState>, McpError> {
-        let id = input.server_id.clone();
-        let server = config::ServerConfig::from_input(input);
+        let (id, server) = config::ServerConfig::from_input(input);
         self.request(|reply| Command::Update {
             workspace: WorkspaceKey::from_path(cwd),
             id,
@@ -107,12 +107,7 @@ impl McpManager {
                 let mut servers = Vec::with_capacity(batch.replies.len());
                 for reply in batch.replies {
                     if let Ok(server) = reply.await {
-                        servers.push(server.unwrap_or_else(|(id, error)| McpServerDiscovery {
-                            prompt: Some(format!("Unavailable MCP server {id}:\n{error}")),
-                            id,
-                            tools: Vec::new(),
-                            error: Some(error.to_string()),
-                        }));
+                        servers.push(McpServerDiscovery::from_result(server));
                     }
                 }
                 Ok::<_, McpError>(McpDiscovery { servers, error: None, configured })

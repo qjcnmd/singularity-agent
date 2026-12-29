@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use protocol::McpTransportConfig;
 use serde_json::json;
 
-use crate::config::ServerConfig;
+use crate::config::{Credentials, ServerConfig};
 
 #[test]
 fn server_config_serde_defaults_roundtrips_and_rejects_invalid_fields() {
@@ -39,14 +39,14 @@ fn server_config_serde_defaults_roundtrips_and_rejects_invalid_fields() {
         },
     };
     for config in [full_stdio, full_http] {
-        config.validate("test").expect("valid configuration");
+        config.clone().validate("test", Credentials::OnDisk).expect("valid configuration");
         for (startup_timeout_sec, tool_timeout_sec) in [(0, 1), (1, 0)] {
             let invalid = ServerConfig {
                 startup_timeout_sec,
                 tool_timeout_sec,
                 ..config.clone()
             };
-            assert!(invalid.validate("test").is_err());
+            assert!(invalid.validate("test", Credentials::OnDisk).is_err());
         }
         let mut encoded = serde_json::to_value(&config).expect("serialize ServerConfig");
         let parsed: ServerConfig = serde_json::from_value(encoded.clone()).expect("roundtrip ServerConfig");
@@ -63,7 +63,7 @@ fn server_config_serde_defaults_roundtrips_and_rejects_invalid_fields() {
         "headers": { "X-Api-Key": "first", "x-api-key": "second" }
     }))
     .expect("HTTP configuration");
-    assert!(duplicate.validate("test").is_err());
+    assert!(duplicate.validate("test", Credentials::OnDisk).is_err());
 
     for invalid in [
         json!({ "type": "stdio", "command": "node", "startupTimeoutSec": null }),
@@ -332,47 +332,38 @@ impl StatefulMcpHarness {
         std::fs::write(&mode_file, initial_mode).expect("write initial mode");
         let script = write_stateful_mcp_script(&tmp.0);
 
-        let manager = crate::McpManager::open(home);
-        manager
-            .save(
-                protocol::McpServerInput {
-                    server_id: "stateful".into(),
-                    startup_timeout_sec: 15,
-                    tool_timeout_sec: 15,
-                    transport: McpTransportConfig::Stdio {
-                        command: "node".into(),
-                        args: vec![script.to_string_lossy().into_owned()],
-                        cwd: None,
-                        env: BTreeMap::from([
-                            ("MCP_MODE_FILE".into(), mode_file.to_string_lossy().into_owned()),
-                            ("MCP_CALLS_FILE".into(), calls_file.to_string_lossy().into_owned()),
-                            ("MCP_EXITED_FILE".into(), exited_file.to_string_lossy().into_owned()),
-                        ]),
-                    },
-                },
-                &ws,
-            )
-            .await
-            .expect("save stateful mcp server");
-
-        Self {
+        let harness = Self {
             _tmp: tmp,
             ws,
             script,
             mode_file,
             calls_file,
             exited_file,
-            manager,
+            manager: crate::McpManager::open(home),
             cancel: tokio_util::sync::CancellationToken::new(),
-        }
+        };
+        harness.save(15).await;
+        harness
     }
 
-    fn env(&self) -> BTreeMap<String, String> {
-        BTreeMap::from([
+    async fn save(&self, tool_timeout_sec: u64) {
+        let env = BTreeMap::from([
             ("MCP_MODE_FILE".into(), self.mode_file.to_string_lossy().into_owned()),
             ("MCP_CALLS_FILE".into(), self.calls_file.to_string_lossy().into_owned()),
             ("MCP_EXITED_FILE".into(), self.exited_file.to_string_lossy().into_owned()),
-        ])
+        ]);
+        let server = protocol::McpServerInput {
+            server_id: "stateful".into(),
+            startup_timeout_sec: 15,
+            tool_timeout_sec,
+            transport: McpTransportConfig::Stdio {
+                command: "node".into(),
+                args: vec![self.script.to_string_lossy().into_owned()],
+                cwd: None,
+                env,
+            },
+        };
+        self.manager.save(server, &self.ws).await.expect("save stateful mcp server");
     }
 
     async fn discover(&self) -> Vec<crate::McpTool> {
@@ -496,6 +487,14 @@ async fn reconnect_contract_drift_latches_slot_blocks_siblings_and_handles_remov
         "sibling removal must block stale execution: {}",
         h.calls()
     );
+    let tools3 = h.discover().await;
+    h.exit_server_and_switch(&tools3, "empty").await;
+    let empty = find_tool(&tools3, "alpha")
+        .call(serde_json::Map::new(), &h.cancel)
+        .await
+        .expect_err("empty list must invalidate every stale tool");
+    assert!(empty.is_contract_changed() && empty.to_string().contains("removed 'alpha'"));
+    assert!(!h.calls().contains("empty:"));
     h.shutdown().await;
 }
 
@@ -545,23 +544,7 @@ async fn retired_slot_requires_prefix_invalidation_and_rediscovers() {
             .content,
         "OK:gen1:alpha"
     );
-    h.manager
-        .save(
-            protocol::McpServerInput {
-                server_id: "stateful".into(),
-                startup_timeout_sec: 15,
-                tool_timeout_sec: 16,
-                transport: McpTransportConfig::Stdio {
-                    command: "node".into(),
-                    args: vec![h.script.to_string_lossy().into_owned()],
-                    cwd: None,
-                    env: h.env(),
-                },
-            },
-            &h.ws,
-        )
-        .await
-        .expect("save changed server config");
+    h.save(16).await;
     let retired = find_tool(&tools, "alpha")
         .call(serde_json::Map::new(), &h.cancel)
         .await
@@ -602,7 +585,15 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
                 "startupTimeoutSec": 10,
                 "toolTimeoutSec": 20
             },
+            "shortcut": { "type": "http", "url": "https:/alice:shortcut-secret@mcp.example.com/" },
+            "Authorization: Bearer id-secret": { "type": "http", "url": false },
             "broken": { "type": "stdio", "command": 123 },
+            "badheaders": { "type": "http", "url": "https://example.com", "headers": "Bearer header-secret" },
+            "badenv": { "type": "stdio", "command": "node", "env": "API_KEY=env-secret" },
+            "badname": {
+                "type": "http", "url": "https://example.com",
+                "headers": { "Authorization: Bearer misplaced-secret": "" }
+            },
             "badurl": { "type": "http", "url": "ftp://mcp.example.com/rpc" },
             "unparsed": { "type": "http", "url": "bad", "headers": { "Authorization": "Bearer bearer-secret" } }
         }
@@ -611,8 +602,40 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
     let manager = crate::McpManager::open(home.clone());
     let states = manager.list(&ws).await.expect("a malformed entry must not fail the list");
     let serialized = serde_json::to_string(&states).expect("serialize states");
-    for leaked in ["topsecret", "querysecret", "bearer-secret", "trace-value"] {
+    for leaked in [
+        "topsecret",
+        "shortcut-secret",
+        "querysecret",
+        "bearer-secret",
+        "trace-value",
+        "header-secret",
+        "env-secret",
+    ] {
         assert!(!serialized.contains(leaked), "RPC state leaked `{leaked}`: {serialized}");
+    }
+    let malformed = [
+        ("broken", "MCP 配置无效。"),
+        ("badheaders", "MCP 配置无效。"),
+        ("badenv", "MCP 配置无效。"),
+        ("badname", "请求头名称无效。"),
+        ("badurl", "请填写完整的 HTTP 或 HTTPS 地址。"),
+        ("unparsed", "请填写完整的 HTTP 或 HTTPS 地址。"),
+        ("Authorization: Bearer id-secret", "MCP 配置无效。"),
+    ];
+    let ids = malformed.map(|(id, _)| id.to_owned());
+    let discovery = manager.discover_only(&ws, &tokio_util::sync::CancellationToken::new(), &ids).await;
+    assert_eq!(discovery.servers.len(), malformed.len());
+    for (id, expected) in malformed {
+        let state = states.iter().find(|state| state.server.server_id == id).expect("entry state");
+        assert!(
+            matches!(&state.connection, protocol::McpConnectionState::Failed { error } if error == expected),
+            "{id} must carry its own configuration error"
+        );
+        let server = discovery.servers.iter().find(|server| server.id == id).expect("discovery");
+        assert_eq!(server.error.as_deref(), Some(expected));
+        let prompt = server.prompt.as_deref().expect("unavailable server prompt");
+        assert_eq!(prompt.lines().last(), Some(expected));
+        assert!(!prompt.contains("-secret"), "MCP discovery leaked a malformed credential");
     }
     let remote = states.iter().find(|state| state.server.server_id == "remote").expect("remote state");
     assert_eq!(remote.server.startup_timeout_sec, 10);
@@ -625,14 +648,6 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
         assert_eq!(value, protocol::MCP_REDACTED_SECRET);
     }
     assert_eq!(headers.len(), 2);
-    for id in ["broken", "badurl"] {
-        let state = states.iter().find(|state| state.server.server_id == id).expect("entry state");
-        assert!(
-            matches!(&state.connection, protocol::McpConnectionState::Failed { error }
-                if error.contains("配置无效")),
-            "{id} must carry its own configuration error"
-        );
-    }
 
     for (id, target, reuse_headers) in [
         ("remote", "https://other.example.com/rpc", true),
@@ -654,6 +669,10 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
         assert!(error.to_string().contains("重新填写凭据"));
     }
 
+    let shortcut = states.iter().find(|s| s.server.server_id == "shortcut").unwrap();
+    assert!(!format!("{shortcut:?}").contains("shortcut-secret"));
+    manager.save(shortcut.server.clone(), &ws).await.expect("reuse URL credentials");
+
     let mut same_origin = remote.server.clone();
     if let McpTransportConfig::Http { url, .. } = &mut same_origin.transport {
         *url = url.replace("/rpc", ":443/v2");
@@ -665,6 +684,10 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
     let disk: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(home.join("mcp.json")).expect("read disk"))
             .expect("parse disk");
+    assert_eq!(disk["mcpServers"]["shortcut"]["url"], raw["mcpServers"]["shortcut"]["url"]);
+    for id in &ids {
+        assert_eq!(disk["mcpServers"][id], raw["mcpServers"][id], "preserve invalid entry {id}");
+    }
     assert_eq!(
         disk.pointer("/mcpServers/remote/url").and_then(serde_json::Value::as_str),
         Some("https://alice:topsecret@mcp.example.com:443/v2?scope=read&api_key=querysecret&scope=write")
@@ -723,10 +746,7 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
         .expect("a broken entry must not block saving its repair");
     let repaired = manager.list(&ws).await.expect("list after repair");
     let broken = repaired.iter().find(|state| state.server.server_id == "broken").expect("repaired entry");
-    assert!(
-        !matches!(&broken.connection, protocol::McpConnectionState::Failed { error } if error.contains("配置无效")),
-        "repaired entry must no longer report a configuration error"
-    );
+    assert!(matches!(broken.connection, protocol::McpConnectionState::NotConnected));
     let new_with_placeholder = protocol::McpServerInput {
         server_id: "fresh".into(),
         startup_timeout_sec: 30,

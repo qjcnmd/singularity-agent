@@ -287,22 +287,24 @@ async fn dual_protocol_roundtrip_and_restart_persistence() {
 
         let mut client = BackendClient::spawn(&env.home).await;
         client
-            .setup_workspace_and_provider(
+            .setup_workspace(
                 &ws,
-                provider_id,
-                protocol,
-                &server.base_url,
-                "demo-model",
-                64000,
-                4096,
+                &provider_config_json(
+                    provider_id,
+                    protocol,
+                    provider_id,
+                    &server.base_url,
+                    "demo-model",
+                    64000,
+                    4096,
+                ),
             )
             .await;
 
         let session_id = client
             .start_session(
                 &ws,
-                provider_id,
-                "demo-model",
+                (provider_id, "demo-model"),
                 Some("high"),
                 "hello round 1",
                 vec![json!({ "name": "img.png", "dataUrl": TINY_PNG_DATA_URL })],
@@ -394,7 +396,10 @@ async fn dual_protocol_roundtrip_and_restart_persistence() {
 
     let mut client = BackendClient::spawn(&env.home).await;
     client
-        .setup_workspace_and_provider(&ws, "msg-a", "messages", &server.base_url, "m-a", 64000, 4096)
+        .setup_workspace(
+            &ws,
+            &provider_config_json("msg-a", "messages", "msg-a", &server.base_url, "m-a", 64000, 4096),
+        )
         .await;
     for (id, protocol, model) in [("resp-b", "responses", "r-b"), ("msg-c", "messages", "m-c")] {
         client
@@ -444,7 +449,7 @@ async fn dual_protocol_roundtrip_and_restart_persistence() {
     )));
 
     let session_id = client
-        .start_session(&ws, "msg-a", "m-a", Some("high"), "turn 1 on msg-a", vec![], vec![])
+        .start_session(&ws, ("msg-a", "m-a"), Some("high"), "turn 1 on msg-a", vec![], vec![])
         .await;
     client.wait_settled(&session_id).await;
 
@@ -541,13 +546,9 @@ async fn concurrent_session_read_rapid_multi_tool_snapshot_invariants() {
     )));
 
     let mut client = BackendClient::spawn(&env.home).await;
-    client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
-        .await;
+    client.setup_local(&ws, &server.base_url).await;
     let _ = client.drain_events();
-    let sid = client
-        .start_session(&ws, "local", "demo", None, "run 12 rapid parallel tools", vec![], vec![])
-        .await;
+    let sid = client.start_local(&ws, "run 12 rapid parallel tools").await;
 
     let mut pending_reads = Vec::new();
     for _ in 0..36 {
@@ -673,9 +674,10 @@ async fn model_remove_provider_invariants() {
         client.rpc_ok("model.saveProvider", json!({ "provider": provider, "apiKey": key })).await;
     }
     let web_cfg = json!({ "baseUrl": "https://search.example.com/v1", "apiKey": "sk-web-secret" });
-    client.rpc_ok("model.saveWebSearch", web_cfg).await;
+    let saved = client.rpc_ok("model.saveWebSearch", web_cfg).await;
 
     let before = client.rpc_ok("model.read", json!({})).await;
+    assert_eq!(before["revision"], saved["revision"], "reading the catalog preserves its revision");
     assert_eq!(provider_ids(&before), vec!["primary", "secondary"]);
     assert_eq!(
         before.pointer("/catalog/webSearch/credentialConfigured").and_then(Value::as_bool),
@@ -686,6 +688,11 @@ async fn model_remove_provider_invariants() {
     assert!(!missing.is_empty(), "removing nonexistent provider must fail explicitly");
 
     let after = client.rpc_ok("model.removeProvider", json!({ "providerId": "primary" })).await;
+    assert_eq!(
+        after["revision"].as_u64(),
+        Some(before["revision"].as_u64().expect("catalog revision") + 1),
+        "only the successful removal advances the revision"
+    );
     let after_text = after.to_string();
     assert!(
         !after_text.contains("sk-primary-secret")
@@ -722,7 +729,7 @@ async fn model_remove_provider_invariants() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged.to_string());
 
     let sid = client
-        .start_session(&ws, "secondary", "m-secondary", None, "use remaining", vec![], vec![])
+        .start_session(&ws, ("secondary", "m-secondary"), None, "use remaining", vec![], vec![])
         .await;
     assert_eq!(
         client.wait_settled(&sid).await.pointer("/summary/status").and_then(Value::as_str),

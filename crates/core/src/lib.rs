@@ -55,47 +55,43 @@ pub fn estimate_json_tokens<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
 }
 
 pub fn take_prefix_for_tokens(text: &str, max_tokens: u64) -> &str {
-    let limit = max_tokens.saturating_mul(TOKEN_SIXTHS_DENOM);
-    if text.is_ascii() {
-        let cut = usize::try_from(limit / ASCII_TOKEN_SIXTHS).unwrap_or(usize::MAX).min(text.len());
-        return &text[..cut];
-    }
-    let (mut sixths, mut end) = (0u64, 0usize);
-    for (idx, ch) in text.char_indices() {
-        let cost = if ch.is_ascii() {
-            ASCII_TOKEN_SIXTHS
-        } else {
-            NON_ASCII_TOKEN_SIXTHS
-        };
-        if sixths.saturating_add(cost) > limit {
-            break;
-        }
-        sixths += cost;
-        end = idx + ch.len_utf8();
+    let (budget, mut end) = token_budget(text, max_tokens);
+    if !text.as_bytes()[..end].is_ascii() {
+        end = utf8_bytes_in_budget(text.chars(), budget);
     }
     &text[..end]
 }
 
 pub fn take_suffix_for_tokens(text: &str, max_tokens: u64) -> &str {
-    let limit = max_tokens.saturating_mul(TOKEN_SIXTHS_DENOM);
-    if text.is_ascii() {
-        let take = usize::try_from(limit / ASCII_TOKEN_SIXTHS).unwrap_or(usize::MAX).min(text.len());
-        return &text[text.len() - take..];
+    let (budget, ascii) = token_budget(text, max_tokens);
+    let mut start = text.len() - ascii;
+    if !text.as_bytes()[start..].is_ascii() {
+        start = text.len() - utf8_bytes_in_budget(text.chars().rev(), budget);
     }
-    let (mut sixths, mut start) = (0u64, text.len());
-    for (idx, ch) in text.char_indices().rev() {
+    &text[start..]
+}
+
+fn token_budget(text: &str, max_tokens: u64) -> (u64, usize) {
+    let sixths = max_tokens.saturating_mul(TOKEN_SIXTHS_DENOM);
+    let ascii = usize::try_from(sixths / ASCII_TOKEN_SIXTHS).unwrap_or(usize::MAX);
+    (sixths, ascii.min(text.len()))
+}
+
+fn utf8_bytes_in_budget(chars: impl Iterator<Item = char>, mut remaining: u64) -> usize {
+    let mut bytes = 0;
+    for ch in chars {
         let cost = if ch.is_ascii() {
             ASCII_TOKEN_SIXTHS
         } else {
             NON_ASCII_TOKEN_SIXTHS
         };
-        if sixths.saturating_add(cost) > limit {
+        if cost > remaining {
             break;
         }
-        sixths += cost;
-        start = idx;
+        remaining -= cost;
+        bytes += ch.len_utf8();
     }
-    &text[start..]
+    bytes
 }
 
 fn token_sixths(bytes: &[u8]) -> u64 {

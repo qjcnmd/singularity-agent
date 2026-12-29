@@ -1,47 +1,41 @@
 use std::time::Instant;
 
-use protocol::{ContextGroup, HistoryItem, ImageUpload, MessageInput, ModelSelection, SessionRewindParams};
+use protocol::{ContextGroup, HistoryItem, ImageUpload, MessageInput, SessionRewindParams};
 use rune::TextEdit;
 
+use crate::bridge::ImageDecodeKey;
 use crate::state::annotations::AnnotationJumpTarget;
-use crate::state::drafts::{InputTriggerKind, input_trigger};
-use crate::state::models::selected_model;
+use crate::state::drafts::{DraftImage, InputTriggerKind};
+use crate::state::models::model_choice;
 use crate::state::workspace::workspace_key;
-use crate::ui::composer::CapsulePopover;
+use crate::ui::composer::{CapsulePopover, active_candidate};
 
-use super::{DesktopApp, image_content_hash};
+use super::DesktopApp;
 
 use super::{
     AnnotationsAction, ComposerAction, ConversationAction, DiagramViewerAction, ModelPickerAction,
     QuestionCardEvent, SettingsSection, SidebarAction, active_composer_trigger, apply_annotations_action,
     apply_conversation_action, apply_diagram_action, ensure_data_loaded, handle_sidebar,
-    insert_trigger_candidate, open_settings_section, refresh_composer_candidates,
-    sync_active_draft_thumbnails, sync_after_state_change,
+    open_settings_section, replace_input_range, sync_active_draft_thumbnails, sync_after_state_change,
 };
 
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "flat sequential event/action router kept together for readability"
-)]
 pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
     let now = Instant::now();
     match action {
         ComposerAction::DraftChanged => {
             let text = app.composer.input.text.clone();
             app.store.set_draft_text(text);
-            app.composer.suggestions_open = active_composer_trigger(&app.composer).is_some();
+            let trigger = active_composer_trigger(&app.composer);
+            app.composer.suggestions_open = trigger.is_some();
             app.composer.suggestion_index = 0;
-            refresh_composer_candidates(app);
             sync_picker_effort(app, true);
-            if let Some(trig) = active_composer_trigger(&app.composer)
-                && trig.kind == InputTriggerKind::Skill
-                && let (Some(ws), Some(bridge)) =
-                    (app.store.active_workspace().map(str::to_owned), app.bridge.as_ref())
-                && app.store.backend.skills.get(&ws, now).is_none()
+            if trigger.is_some_and(|t| t.kind == InputTriggerKind::Skill)
+                && let (Some(ws), Some(bridge)) = (app.store.active_workspace(), &app.bridge)
+                && app.store.backend.skills.get(ws, now).is_none()
             {
-                bridge.list_skills(ws, false);
+                bridge.list_skills(ws.to_owned(), false);
             }
         }
         ComposerAction::Submit => {
@@ -87,48 +81,22 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
                 return;
             }
             let data_url = format!("data:image/png;base64,{}", crate::bridge::encode_base64(&png));
-            let dk = crate::bridge::ImageDecodeKey::DraftThumb(image_content_hash(&data_url));
-            app.images.queue_decode(
-                app.bridge.as_ref(),
-                dk,
-                &data_url,
-                super::images::DRAFT_THUMB_MAX_SIDE,
-                true,
-            );
-            let upload = ImageUpload {
+            let image = DraftImage::from(ImageUpload {
                 name: format!("pasted-{}.png", uuid::Uuid::now_v7()),
                 data_url,
-            };
-            app.store.edit_draft(|draft| {
-                draft.images.push(upload);
             });
+            let key = ImageDecodeKey::DraftThumb(image.hash());
+            app.store.edit_draft(|draft| draft.images.push(image));
+            app.images.clear_failure(&key);
+            app.images.queue_decode(app.bridge.as_ref(), &key, app.store.input_draft());
         }
         ComposerAction::SetDropHover(hover) => app.composer.drop_hovered = hover,
         ComposerAction::OpenImage(index) => {
-            let Some(ImageUpload { name, data_url }) = app.store.input_draft().images.get(index) else {
-                return;
-            };
-            let hash = image_content_hash(data_url);
-            let full_key = crate::bridge::ImageDecodeKey::DraftLightbox(hash);
-            app.images.clear_failure(&full_key);
-            let full_pixels = app.images.lightbox_pixels(&full_key).cloned();
-            if full_pixels.is_none() {
-                app.images.queue_decode(
-                    app.bridge.as_ref(),
-                    full_key.clone(),
-                    data_url,
-                    super::images::LIGHTBOX_IMAGE_MAX_SIDE,
-                    true,
-                );
+            if let Some(image) = app.store.input_draft().images.get(index) {
+                let key = ImageDecodeKey::DraftLightbox(image.hash());
+                let preview = app.composer.decoded_images.get(&image.hash()).cloned();
+                super::images::open_lightbox(app, key, image.upload().name.clone(), None, preview);
             }
-            let pixels = full_pixels.or_else(|| app.composer.decoded_images.get(&hash).cloned());
-            app.dialog_enter.restart();
-            app.image_lightbox = Some(super::ImageLightboxState {
-                key: full_key,
-                name: name.clone(),
-                dimensions: None,
-                pixels,
-            });
         }
         ComposerAction::RetrySkills => {
             if let (Some(ws), Some(bridge)) =
@@ -140,11 +108,7 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
         }
         ComposerAction::RetryContextPreview => {
             if let Some(ws) = app.store.active_workspace().map(str::to_owned) {
-                app.store.pending.context_preview_errors.remove(&workspace_key(&ws));
-                let seq = app.store.begin_context_preview(&ws);
-                if let Some(bridge) = app.bridge.as_ref() {
-                    bridge.context_preview(ws, seq);
-                }
+                app.store.request_context_preview(&ws, app.bridge.as_ref());
             }
         }
         ComposerAction::RemoveImage(idx) => {
@@ -179,54 +143,19 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
         ComposerAction::RemoveAnnotation(id) => {
             app.store.remove_annotation(&id);
         }
-        ComposerAction::SelectSkillCandidate { name, start, end } => {
-            insert_trigger_candidate(&mut app.composer.input, start, end, &format!("/{name} "));
+        ComposerAction::SelectCandidate { text, start, end } => {
+            replace_input_range(&mut app.composer.input, start, end, &text);
             app.store.set_draft_text(app.composer.input.text.clone());
             app.composer.suggestions_open = false;
         }
-        ComposerAction::SelectFileCandidate { path, start, end } => {
-            insert_trigger_candidate(&mut app.composer.input, start, end, &format!("@{path} "));
-            app.store.set_draft_text(app.composer.input.text.clone());
-            app.composer.suggestions_open = false;
-        }
-        ComposerAction::MoveSuggestion(delta) => {
-            let count = app.composer.skill_candidates.len().max(app.composer.file_candidates.len());
-            if count > 0 {
-                let next = (app.composer.suggestion_index as isize + delta).rem_euclid(count as isize);
-                app.composer.suggestion_index = next as usize;
-            }
+        ComposerAction::MoveSuggestion { delta, count } => {
+            let current = app.composer.highlighted_suggestion(count);
+            let next = (current as isize + delta).rem_euclid(count as isize);
+            app.composer.suggestion_index = next as usize;
         }
         ComposerAction::AcceptActiveSuggestion => {
-            if let Some(trig) = input_trigger(&app.composer.input.text, app.composer.input.focus) {
-                match trig.kind {
-                    InputTriggerKind::Skill => {
-                        if let Some(skill) = app.composer.skill_candidates.get(app.composer.suggestion_index)
-                        {
-                            let name = skill.name.clone();
-                            handle_composer(
-                                app,
-                                ComposerAction::SelectSkillCandidate {
-                                    name,
-                                    start: trig.start,
-                                    end: trig.end,
-                                },
-                            );
-                        }
-                    }
-                    InputTriggerKind::File => {
-                        if let Some(path) = app.composer.file_candidates.get(app.composer.suggestion_index) {
-                            let path = path.clone();
-                            handle_composer(
-                                app,
-                                ComposerAction::SelectFileCandidate {
-                                    path,
-                                    start: trig.start,
-                                    end: trig.end,
-                                },
-                            );
-                        }
-                    }
-                }
+            if let Some(action) = active_candidate(&app.store, &app.composer) {
+                handle_composer(app, action);
             }
         }
         ComposerAction::DismissSuggestions => app.composer.suggestions_open = false,
@@ -340,36 +269,13 @@ pub fn handle_conversation(app: &mut DesktopApp, action: ConversationAction) {
             apply_diagram_action(&mut app.diagram_viewer, DiagramViewerAction::Open { source });
         }
         ConversationAction::OpenImage { session_id, image } => {
-            let img_key = (session_id.clone(), image.id.clone());
-            let full_key = crate::bridge::ImageDecodeKey::SessionLightbox {
+            let preview = app.images.session_pixels(&(session_id.clone(), image.id.clone())).cloned();
+            app.images.clear_failure(&ImageDecodeKey::SessionInline {
                 session_id: session_id.clone(),
                 image_id: image.id.clone(),
-            };
-            let inline_key = crate::bridge::ImageDecodeKey::SessionInline {
-                session_id: session_id.clone(),
-                image_id: image.id.clone(),
-            };
-            app.images.clear_failure(&full_key);
-            app.images.clear_failure(&inline_key);
-            let full_pixels = app.images.lightbox_pixels(&full_key).cloned();
-            if full_pixels.is_none() {
-                app.images.queue_session_decode(
-                    app.bridge.as_ref(),
-                    full_key.clone(),
-                    session_id,
-                    image.id,
-                    super::images::LIGHTBOX_IMAGE_MAX_SIDE,
-                    true,
-                );
-            }
-            let pixels = full_pixels.or_else(|| app.images.session_pixels(&img_key).cloned());
-            app.dialog_enter.restart();
-            app.image_lightbox = Some(super::ImageLightboxState {
-                key: full_key,
-                name: image.name,
-                dimensions: Some((image.width, image.height)),
-                pixels,
             });
+            let key = ImageDecodeKey::SessionLightbox { session_id, image_id: image.id };
+            super::images::open_lightbox(app, key, image.name, Some((image.width, image.height)), preview);
         }
         ConversationAction::ImageVisibilityChanged { session_id, slot_key, image_id, visible } => {
             if app.store.active_session_id() == Some(session_id.as_str())
@@ -491,43 +397,36 @@ pub fn handle_diagram(app: &mut DesktopApp, action: DiagramViewerAction) {
 }
 
 pub fn handle_model_picker(app: &mut DesktopApp, action: ModelPickerAction) {
-    match action {
-        ModelPickerAction::SelectModel { .. }
-        | ModelPickerAction::SetEffort(_)
-        | ModelPickerAction::ToggleEffort => {
-            if let Some(next) = action.selection(app.model_catalog(), app.current_selection()) {
-                apply_model_selection(app, next);
+    let selection = match action {
+        ModelPickerAction::SelectModel { provider_id, model_id } => model_choice(
+            app.store.model_catalog(),
+            provider_id,
+            model_id,
+            app.store.model_selection().and_then(|s| s.reasoning.as_ref()),
+        ),
+        ModelPickerAction::SetEffort(effort) => {
+            let Some(mut selection) = app.store.model_selection().cloned() else {
+                return;
+            };
+            selection.reasoning = Some(effort);
+            selection
+        }
+        ModelPickerAction::ToggleEffort => {
+            let Some(mut selection) = app.store.model_selection().cloned() else {
+                return;
+            };
+            let off = selection.reasoning.as_deref() == Some("off");
+            selection.reasoning = Some(if off { "on" } else { "off" }.to_owned());
+            selection
+        }
+        ModelPickerAction::Close | ModelPickerAction::OpenSettingsModels => {
+            app.model_picker.set_open(false, app.reduced_motion.get());
+            if action == ModelPickerAction::OpenSettingsModels {
+                open_settings_section(app, SettingsSection::Models);
             }
+            return;
         }
-        ModelPickerAction::Close => {
-            app.model_picker.set_open(false, app.reduced_motion.get());
-        }
-        ModelPickerAction::OpenSettingsModels => {
-            app.model_picker.set_open(false, app.reduced_motion.get());
-            open_settings_section(app, SettingsSection::Models);
-        }
-    }
-}
-
-pub(crate) fn rect_close(prev: Option<[f32; 4]>, next: [f32; 4]) -> bool {
-    prev.is_some_and(|p| (0..4).all(|i| (p[i] - next[i]).abs() <= 0.5))
-}
-
-pub(crate) fn sync_picker_effort(app: &mut DesktopApp, instant: bool) {
-    let sel = app.current_selection();
-    let update = selected_model(app.model_catalog(), sel.as_ref()).map(|cur| {
-        let variants = crate::state::models::sort_reasoning_variants(cur.model.reasoning_variants.as_deref());
-        let idx = cur.effort.and_then(|e| variants.iter().position(|v| v == e)).unwrap_or(0);
-        (variants.len(), idx, cur.effort.map(str::to_owned))
-    });
-    if let Some((len, idx, label)) = update {
-        let rm = app.reduced_motion.get();
-        app.model_picker.effort.sync_target(len, idx, instant || rm);
-        app.model_picker.effort.sync_label(label.as_deref(), rm);
-    }
-}
-
-fn apply_model_selection(app: &mut DesktopApp, selection: ModelSelection) {
+    };
     if let Some(sid) = app.store.active_session_id().map(str::to_owned) {
         if let Some(bridge) = app.bridge.as_ref() {
             app.store.update_session_settings(sid, selection, bridge);
@@ -539,4 +438,14 @@ fn apply_model_selection(app: &mut DesktopApp, selection: ModelSelection) {
         }
     }
     sync_picker_effort(app, false);
+}
+
+pub(crate) fn rect_close(prev: Option<[f32; 4]>, next: [f32; 4]) -> bool {
+    prev.is_some_and(|p| (0..4).all(|i| (p[i] - next[i]).abs() <= 0.5))
+}
+
+pub(crate) fn sync_picker_effort(app: &mut DesktopApp, instant: bool) {
+    if let Some(current) = app.store.selected_model() {
+        app.model_picker.sync_effort(&current, instant, app.reduced_motion.get());
+    }
 }

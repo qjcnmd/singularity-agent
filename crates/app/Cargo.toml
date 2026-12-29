@@ -26,15 +26,14 @@ protocol = { path = "../protocol" }
 agent = { path = "../agent" }
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v7"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-base64 = "0.22"
 open = { version = "5", features = ["shellexecute-on-windows"] }
 
 [dev-dependencies]
 rusqlite.workspace = true
-tokio = { workspace = true, features = ["net", "process"] }
+tokio = { workspace = true, features = ["net"] }

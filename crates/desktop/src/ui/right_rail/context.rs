@@ -8,6 +8,7 @@ use crate::state::execution::{SessionContext, SessionView};
 use crate::state::sync::{ContextUsageStats, ContextUsageTone, context_usage_stats};
 use crate::state::workspace::{FileTab, split_path_name_dir};
 use crate::theme::{RADIUS_PILL, ThemeTokens, hex};
+use crate::ui::file_panel::changed_status_label;
 use crate::ui::primitives::{changed_status_color, diff_counts_row, inline_error_retry_row, lbl};
 
 use super::{
@@ -345,69 +346,57 @@ pub(super) fn changes_section<S: 'static>(
         .child(head)
         .child(split);
     let hover = hover_tint(tokens);
+    let file_row = |title: &str, path: &str, detail: &str, deleted: bool, action: RightRailAction| {
+        let (entry, title) =
+            super::row_and_title(title, detail, lbl(title, 11.5, 400.0, 15.0, tokens.ink_soft));
+        let press = on_action.clone();
+        entry
+            .role("button")
+            .w_full()
+            .min_h(23.0)
+            .px(4.0)
+            .gap(6.0)
+            .radius(5.0)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .hover_fill(hover)
+            .on_press(move |s: &mut S| press(s, action.clone()))
+            .child(file_type_icon_with_deleted(path, 14.0, tokens.dark, deleted))
+            .child(title)
+    };
     let mut list = col().w_full().pt(4.0).gap(1.0).max_h(184.0).scroll(ScrollSpec { stick_bottom: false });
     if open && is_changes {
         for f in changed_files {
             let (name, _) = split_path_name_dir(&f.path);
-            let (path, act) = (f.path.clone(), on_action.clone());
-            let mut item = row()
-                .role("button")
-                .w_full()
-                .min_h(23.0)
-                .px(4.0)
-                .gap(6.0)
-                .radius(5.0)
-                .center_y()
-                .cursor(Cursor::Pointer)
-                .hover_fill(hover)
-                .help(format!("{} · {}", crate::ui::file_panel::changed_status_label(f.status), f.path))
-                .on_press(move |s: &mut S| act(s, RightRailAction::OpenChangedFile(path.clone())))
-                .child(file_type_icon_with_deleted(
-                    &f.path,
-                    14.0,
-                    tokens.dark,
-                    f.status == ChangedFileStatus::Deleted,
-                ))
-                .child(lbl(name, 11.5, 400.0, 15.0, tokens.ink_soft).grow(1.0).min_w(0.0).truncate());
-            if f.added > 0 || f.deleted > 0 {
-                item = item
-                    .child(diff_counts_row(f.added, f.deleted, false, true, 11.0, 450.0, 12.0, 6.0, tokens));
+            let status = changed_status_label(f.status);
+            let item = file_row(
+                &name,
+                &f.path,
+                &format!("{status} · {}", f.path),
+                f.status == ChangedFileStatus::Deleted,
+                RightRailAction::OpenChangedFile(f.path.clone()),
+            );
+            let detail = if f.added > 0 || f.deleted > 0 {
+                diff_counts_row(f.added, f.deleted, false, true, 11.0, 450.0, 12.0, 6.0, tokens)
             } else {
-                item = item.child(lbl(
-                    crate::ui::file_panel::changed_status_label(f.status),
-                    10.5,
-                    400.0,
-                    12.0,
-                    changed_status_color(f.status, tokens),
-                ));
-            }
-            list = list.child(item);
+                lbl(status, 10.5, 400.0, 12.0, changed_status_color(f.status, tokens))
+            };
+            list = list.child(item.child(detail));
         }
     } else if open {
         for tab in file_tabs {
-            let (tid, act) = (tab.id().to_owned(), on_action.clone());
             let title = tab.title();
             let path = match tab {
                 FileTab::File { path, .. } => path.as_str(),
                 _ => title,
             };
-            let (entry, title) =
-                super::row_and_title(title, path, lbl(title, 11.5, 400.0, 15.0, tokens.ink_soft));
-            list = list.child(
-                entry
-                    .role("button")
-                    .w_full()
-                    .min_h(23.0)
-                    .px(4.0)
-                    .gap(6.0)
-                    .radius(5.0)
-                    .center_y()
-                    .cursor(Cursor::Pointer)
-                    .hover_fill(hover)
-                    .on_press(move |s: &mut S| act(s, RightRailAction::OpenFileTab(tid.clone())))
-                    .child(file_type_icon_with_deleted(path, 14.0, tokens.dark, false))
-                    .child(title),
-            );
+            list = list.child(file_row(
+                title,
+                path,
+                path,
+                false,
+                RightRailAction::OpenFileTab(tab.id().to_owned()),
+            ));
         }
     }
     col().w_full().pb(9.0).child(overview).child(

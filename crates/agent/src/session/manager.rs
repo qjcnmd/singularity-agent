@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Mutex;
 
 use app_core::now_iso;
-use model::{ContentBlock, Message};
+use model::Message;
 use protocol::{BranchInfo, ModelSelection, ThreadSummary, TurnStatus};
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -12,7 +12,9 @@ use super::format::{
     CompactionEntry, LedgerRecord, MessageDisplay, Result, SessionEntry, SessionError, SessionMetadata,
     entry_id_from_text_item, user_visible_text,
 };
-use super::store::{SessionStore, branch_info, insert_entry, load_suffix_and_branches, turn_status_str};
+use super::store::{
+    SessionStore, branch_info, decode_entries, insert_entry, load_suffix_and_branches, turn_status_str,
+};
 use super::{new_entry_id, session_images_directory, session_outputs_directory};
 
 #[derive(Debug, Clone)]
@@ -38,8 +40,8 @@ pub struct SessionData {
     pub(super) model: ModelSelection,
     pub(super) disabled_modules: Vec<String>,
     pub(super) branches: HashMap<String, BranchInfo>,
-    /// Per-entry exact token estimates `(with_thinking, without_thinking)` keyed by immutable entry ID.
-    pub(super) token_cache: Arc<RwLock<HashMap<String, (u64, u64)>>>,
+    /// Cleared placeholders depend on their tool call. Only original entries have immutable estimates.
+    pub(super) token_cache: Mutex<HashMap<String, super::context::TokenEstimate>>,
 }
 
 impl SessionData {
@@ -106,6 +108,20 @@ impl SessionData {
 
     fn leaf(&self) -> Option<&str> {
         self.entries.last().map(SessionEntry::id)
+    }
+
+    fn publish_suffix(
+        &mut self,
+        shared: usize,
+        entries: Vec<SessionEntry>,
+        summary: ThreadSummary,
+        selection: ModelSelection,
+    ) {
+        self.entries.truncate(shared);
+        self.entries.extend(entries);
+        self.summary = summary;
+        self.model = selection;
+        self.summary_version += 1;
     }
 }
 
@@ -195,23 +211,16 @@ impl SessionManager {
             observation,
             display,
         };
-        self.append_entry(entry)?;
+        let saved = self.append_entry(entry)?;
         staged.commit();
-        Ok(self.data.entries.last().expect("entry was just pushed"))
+        Ok(saved)
     }
 
     pub(crate) fn append_entries(&mut self, entries: Vec<SessionEntry>) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
-        let mut summary = self.data.summary.clone();
-        let mut selection = self.data.model.clone();
-        for entry in &entries {
-            observe_summary(&mut summary, entry);
-            if let Some(next) = entry_selection(entry) {
-                selection = next.clone();
-            }
-        }
+        let (summary, selection) = self.project_entries(self.data.summary.clone(), &entries);
         let previous_leaf = self.data.leaf();
         let mut db = self.store.lock();
         let txn = db.transaction()?;
@@ -222,10 +231,7 @@ impl SessionManager {
         }
         update_session(&txn, &summary, &selection, previous_leaf, leaf)?;
         txn.commit()?;
-        self.data.model = selection;
-        self.data.summary = summary;
-        self.data.summary_version += 1;
-        self.data.entries.extend(entries);
+        self.data.publish_suffix(self.data.entries.len(), entries, summary, selection);
         Ok(())
     }
 
@@ -276,19 +282,14 @@ impl SessionManager {
                 leaf = Some(entry.id());
             }
             insert_entry(&txn, self.data.session_id(), leaf, Some(&origin_id), &replacement)?;
-            let leaf = Some(replacement.id());
-            update_session(&txn, &summary, &selection, self.data.leaf(), leaf)?;
-            let branches = branch_info(&txn, self.data.session_id(), leaf)?;
+            update_session(&txn, &summary, &selection, self.data.leaf(), Some(replacement.id()))?;
+            let branches = branch_info(&txn, self.data.session_id(), replacement.id())?;
             txn.commit()?;
             branches
         };
         staged.commit();
-        self.data.summary = summary;
-        self.data.summary_version += 1;
-        self.data.model = selection;
-        self.data.entries.truncate(cut_idx);
-        self.data.entries.extend(new_entries);
-        self.data.entries.push(replacement);
+        new_entries.push(replacement);
+        self.data.publish_suffix(cut_idx, new_entries, summary, selection);
         self.data.branches = branches;
         Ok(started_at)
     }
@@ -298,45 +299,34 @@ impl SessionManager {
     }
 
     pub(crate) fn select_branch(&mut self, entry_id: &str, descend: bool) -> Result<bool> {
-        let existing_ids: HashMap<&str, usize> =
-            self.data.entries.iter().enumerate().map(|(idx, e)| (e.id(), idx)).collect();
         let (leaf, shared_prefix, suffix_raw, branches) = {
             let mut db = self.store.lock();
             let txn = db.transaction()?;
-            let leaf: String = if descend {
-                txn.prepare_cached(
-                    "WITH RECURSIVE descendants(id, seq) AS (
+            let leaf_query = if descend {
+                "WITH RECURSIVE descendants(id, seq) AS (
                      SELECT id, seq FROM entries WHERE session_id = ?1 AND id = ?2
                      UNION ALL
                      SELECT e.id, e.seq FROM descendants d
                      JOIN entries e ON e.session_id = ?1 AND e.parent_id = d.id
                  )
-                 SELECT id FROM descendants ORDER BY seq DESC LIMIT 1",
-                )?
+                 SELECT id FROM descendants ORDER BY seq DESC LIMIT 1"
+            } else {
+                "SELECT id FROM entries WHERE session_id = ?1 AND id = ?2"
+            };
+            let leaf: String = txn
+                .prepare_cached(leaf_query)?
                 .query_row(params![self.data.session_id(), entry_id], |row| row.get(0))
                 .optional()?
-                .ok_or_else(|| SessionError::InvalidSession(format!("未找到目标条目：{entry_id}")))?
-            } else {
-                let exists: bool = txn
-                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM entries WHERE session_id = ?1 AND id = ?2)")?
-                    .query_row(params![self.data.session_id(), entry_id], |row| row.get(0))?;
-                if !exists {
-                    return Err(SessionError::InvalidSession(format!("未找到目标条目：{entry_id}")));
-                }
-                entry_id.to_owned()
-            };
+                .ok_or_else(|| SessionError::InvalidSession(format!("未找到目标条目：{entry_id}")))?;
             if Some(leaf.as_str()) == self.data.leaf() {
                 return Ok(false);
             }
             let (shared_prefix, suffix_raw, branches) =
-                load_suffix_and_branches(&txn, self.data.session_id(), &leaf, &existing_ids)?;
+                load_suffix_and_branches(&txn, self.data.session_id(), Some(&leaf), &self.data.entries)?;
             txn.commit()?;
             (leaf, shared_prefix, suffix_raw, branches)
         };
-        let mut suffix_entries = Vec::with_capacity(suffix_raw.len());
-        for raw in suffix_raw {
-            suffix_entries.push(serde_json::from_str::<SessionEntry>(&raw)?);
-        }
+        let suffix_entries = decode_entries(suffix_raw)?;
         let (mut summary, selection) =
             self.project_branch(self.data.entries[..shared_prefix].iter().chain(&suffix_entries));
         summary.updated_at = now_iso();
@@ -346,11 +336,7 @@ impl SessionManager {
             update_session(&txn, &summary, &selection, self.data.leaf(), Some(&leaf))?;
             txn.commit()?;
         }
-        self.data.summary = summary;
-        self.data.summary_version += 1;
-        self.data.model = selection;
-        self.data.entries.truncate(shared_prefix);
-        self.data.entries.extend(suffix_entries);
+        self.data.publish_suffix(shared_prefix, suffix_entries, summary, selection);
         self.data.branches = branches;
         Ok(true)
     }
@@ -359,12 +345,20 @@ impl SessionManager {
         &self,
         entries: impl IntoIterator<Item = &'a SessionEntry>,
     ) -> (ThreadSummary, ModelSelection) {
-        let mut summary = ThreadSummary {
+        let summary = ThreadSummary {
             updated_at: self.data.summary.created_at.clone(),
             title: None,
             status: None,
             ..self.data.summary.clone()
         };
+        self.project_entries(summary, entries)
+    }
+
+    fn project_entries<'a>(
+        &self,
+        mut summary: ThreadSummary,
+        entries: impl IntoIterator<Item = &'a SessionEntry>,
+    ) -> (ThreadSummary, ModelSelection) {
         let mut selection = &self.data.model;
         for entry in entries {
             observe_summary(&mut summary, entry);
@@ -509,11 +503,13 @@ fn derive_user_title(
 ) -> Option<String> {
     let mut title = String::new();
     let mut remaining = max_chars;
-    let words = message.content().iter().enumerate().filter_map(|(index, block)| match block {
-        ContentBlock::Text { .. } => user_visible_text(display, index, block).map(str::split_whitespace),
-        _ => None,
-    });
-    for word in words.flatten() {
+    let words = message
+        .content()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| user_visible_text(display, index, block))
+        .flat_map(str::split_whitespace);
+    for word in words {
         if remaining == 0 {
             break;
         }

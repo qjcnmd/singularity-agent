@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,15 +9,44 @@ use crate::state::workspace::workspace_key;
 
 pub const SKILL_CACHE_TTL: Duration = Duration::from_secs(30);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftImage {
+    upload: Arc<ImageUpload>,
+    hash: u64,
+}
+
+impl From<ImageUpload> for DraftImage {
+    fn from(image: ImageUpload) -> Self {
+        Self {
+            hash: super::content_hash(&image.data_url),
+            upload: Arc::new(image),
+        }
+    }
+}
+
+impl DraftImage {
+    pub fn hash(&self) -> u64 {
+        self.hash
+    }
+
+    pub fn upload(&self) -> &Arc<ImageUpload> {
+        &self.upload
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Draft {
     pub text: String,
-    pub images: Vec<ImageUpload>,
+    pub images: Vec<DraftImage>,
     pub files: Vec<String>,
     pub annotations: Vec<DraftAnnotation>,
 }
 
 impl Draft {
+    pub(crate) fn image_hashes(&self) -> BTreeSet<u64> {
+        self.images.iter().map(DraftImage::hash).collect()
+    }
+
     pub fn has_attachments(&self) -> bool {
         !self.images.is_empty() || !self.files.is_empty() || !self.annotations.is_empty()
     }
@@ -83,210 +112,37 @@ pub fn tokenize_skill_message(text: &str, skills: &[SkillReference]) -> Vec<Skil
     if text.is_empty() {
         return Vec::new();
     }
-    if skills.is_empty() {
-        return vec![SkillTextSegment::Text {
-            text: text.to_owned(),
-            start: 0,
-            end: text.len(),
-        }];
-    }
-    let by_name: BTreeMap<&str, &SkillReference> = skills.iter().map(|s| (s.name.as_str(), s)).collect();
-    let mut out: Vec<SkillTextSegment> = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
-    let mut line_start = 0usize;
-
-    while line_start < text.len() {
-        let rest = text.get(line_start..).unwrap_or("");
-        let (line, next_line_start) = match rest.find('\n') {
-            Some(rel) => (rest.get(..rel).unwrap_or(""), line_start + rel + 1),
-            None => (rest, text.len()),
-        };
-        let line_end = line_start + line.len();
-
-        if let Some((marker, count)) = fence {
-            let trimmed = line.trim_start_matches([' ', '\t']);
-            let lead = count_leading_char(trimmed, marker);
-            if lead >= count && trimmed.get(lead..).is_some_and(|r| r.trim().is_empty()) {
-                fence = None;
-            }
-            push_text_segment(&mut out, text, line_start, next_line_start);
-            line_start = next_line_start;
-            continue;
-        }
-
-        if let Some(opened) = parse_opening_fence(line) {
-            fence = Some(opened);
-            push_text_segment(&mut out, text, line_start, next_line_start);
-            line_start = next_line_start;
-            continue;
-        }
-
-        scan_line_with_skills(text, line, line_start, &by_name, &mut out);
-        if next_line_start > line_end {
-            push_text_segment(&mut out, text, line_end, next_line_start);
-        }
-        line_start = next_line_start;
-    }
-
-    out
-}
-
-fn push_text_segment(out: &mut Vec<SkillTextSegment>, full: &str, start: usize, end: usize) {
-    if end <= start {
-        return;
-    }
-    if let Some(SkillTextSegment::Text { text, end: prev_end, .. }) = out.last_mut()
-        && *prev_end == start
-    {
-        *prev_end = end;
-        text.push_str(full.get(start..end).unwrap_or(""));
-        return;
-    }
-    out.push(SkillTextSegment::Text {
-        text: full.get(start..end).unwrap_or("").to_owned(),
+    let plain = |start, end| SkillTextSegment::Text {
+        text: text[start..end].to_owned(),
         start,
         end,
-    });
-}
-
-fn count_leading_char(text: &str, ch: char) -> usize {
-    text.chars().take_while(|c| *c == ch).count()
-}
-
-fn parse_opening_fence(line: &str) -> Option<(char, usize)> {
-    let trimmed = line.trim_start_matches([' ', '\t']);
-    let marker = trimmed.chars().next()?;
-    if marker != '`' && marker != '~' {
-        return None;
+    };
+    if skills.is_empty() {
+        return vec![plain(0, text.len())];
     }
-    let count = count_leading_char(trimmed, marker);
-    if count < 3 {
-        return None;
-    }
-    if marker == '`' && trimmed.get(count..).is_some_and(|rest| rest.contains('`')) {
-        return None;
-    }
-    Some((marker, count))
-}
-
-fn find_closing_backticks(line: &str, start_byte: usize, ticks: usize) -> Option<usize> {
-    let mut pos = start_byte;
-    while let Some(slice) = line.get(pos..) {
-        let Some(ch) = slice.chars().next() else {
-            break;
-        };
-        if ch != '`' {
-            pos += ch.len_utf8();
+    let by_name: BTreeMap<_, _> = skills.iter().map(|s| (s.name.as_str(), s)).collect();
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    for token in app_core::skills::slash_tokens(text) {
+        let Some(&skill) = by_name.get(&token[1..]) else {
             continue;
-        }
-        let run = count_leading_char(slice, '`');
-        if run == ticks {
-            return Some(pos + run);
-        }
-        pos += run;
-    }
-    None
-}
-
-fn scan_line_with_skills(
-    full: &str,
-    line: &str,
-    line_start: usize,
-    by_name: &BTreeMap<&str, &SkillReference>,
-    out: &mut Vec<SkillTextSegment>,
-) {
-    let mut pos = 0usize;
-    let mut seg_start = 0usize;
-    while let Some(slice) = line.get(pos..) {
-        let Some(ch) = slice.chars().next() else {
-            break;
         };
-        if ch != '`' {
-            pos += ch.len_utf8();
-            continue;
+        let range = text.substr_range(token).expect("slash tokens borrow the message");
+        if cursor < range.start {
+            out.push(plain(cursor, range.start));
         }
-        let ticks = count_leading_char(slice, '`');
-        if let Some(close_end) = find_closing_backticks(line, pos + ticks, ticks) {
-            scan_segment_with_skills(
-                full,
-                line.get(seg_start..pos).unwrap_or(""),
-                line_start + seg_start,
-                seg_start > 0,
-                true,
-                by_name,
-                out,
-            );
-            push_text_segment(out, full, line_start + pos, line_start + close_end);
-            pos = close_end;
-            seg_start = pos;
-        } else {
-            pos += ticks;
-        }
+        out.push(SkillTextSegment::Skill {
+            text: token.to_owned(),
+            skill: skill.clone(),
+            start: range.start,
+            end: range.end,
+        });
+        cursor = range.end;
     }
-    scan_segment_with_skills(
-        full,
-        line.get(seg_start..).unwrap_or(""),
-        line_start + seg_start,
-        seg_start > 0,
-        false,
-        by_name,
-        out,
-    );
-}
-
-fn scan_segment_with_skills(
-    full: &str,
-    segment: &str,
-    segment_offset: usize,
-    attached_left: bool,
-    attached_right: bool,
-    by_name: &BTreeMap<&str, &SkillReference>,
-    out: &mut Vec<SkillTextSegment>,
-) {
-    if segment.is_empty() {
-        return;
+    if cursor < text.len() {
+        out.push(plain(cursor, text.len()));
     }
-    let mut parts: Vec<(usize, usize, bool)> = Vec::new();
-    let mut idx = 0usize;
-    while let Some(slice) = segment.get(idx..) {
-        let Some(first) = slice.chars().next() else {
-            break;
-        };
-        let is_ws = first.is_whitespace();
-        let len = slice
-            .char_indices()
-            .take_while(|(_, c)| c.is_whitespace() == is_ws)
-            .last()
-            .map_or(first.len_utf8(), |(offset, c)| offset + c.len_utf8());
-        parts.push((idx, idx + len, is_ws));
-        idx += len;
-    }
-
-    let skip_first = attached_left && parts.first().is_some_and(|p| !p.2);
-    let skip_last = attached_right && parts.last().is_some_and(|p| !p.2);
-    let last_idx = parts.len().saturating_sub(1);
-
-    for (i, (rel_start, rel_end, is_ws)) in parts.into_iter().enumerate() {
-        let start = segment_offset + rel_start;
-        let end = segment_offset + rel_end;
-        let part = segment.get(rel_start..rel_end).unwrap_or("");
-        let attached = (skip_first && i == 0) || (skip_last && i == last_idx);
-        if !is_ws
-            && !attached
-            && let Some(name) = part.strip_prefix('/')
-            && !name.contains(['/', '\\'])
-            && let Some(skill) = by_name.get(name)
-        {
-            out.push(SkillTextSegment::Skill {
-                text: part.to_owned(),
-                skill: (*skill).clone(),
-                start,
-                end,
-            });
-            continue;
-        }
-        push_text_segment(out, full, start, end);
-    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,12 +199,11 @@ pub fn filter_skill_candidates<'a>(catalog: &'a SkillCatalog, query: &str) -> Ve
                 return Some((0, skill));
             }
             let name = skill.name.to_ascii_lowercase();
-            let desc = skill.description.to_ascii_lowercase();
             if name.starts_with(&q) {
                 Some((0, skill))
             } else if name.contains(&q) {
                 Some((1, skill))
-            } else if desc.contains(&q) {
+            } else if skill.description.to_ascii_lowercase().contains(&q) {
                 Some((2, skill))
             } else {
                 None
@@ -359,29 +214,33 @@ pub fn filter_skill_candidates<'a>(catalog: &'a SkillCatalog, query: &str) -> Ve
     matches.into_iter().map(|(_, s)| s).collect()
 }
 
-pub fn filter_file_candidates<'a>(paths: &'a [String], query: &str) -> Vec<&'a str> {
-    let q = query.trim().replace('\\', "/").to_ascii_lowercase();
-    let mut matches: Vec<(u8, &'a str)> = paths
-        .iter()
-        .filter_map(|path| {
-            let norm = path.replace('\\', "/").to_ascii_lowercase();
-            if q.is_empty() {
-                return Some((0, path.as_str()));
+pub(crate) fn filter_file_candidates<'a>(paths: impl Iterator<Item = &'a str>, query: &str) -> Vec<usize> {
+    let mut query = query.trim().replace('\\', "/");
+    query.make_ascii_lowercase();
+    let mut matches: Vec<_> = paths
+        .enumerate()
+        .filter_map(|(index, path)| {
+            if query.is_empty() {
+                return Some((0, path, index));
             }
-            let base = norm.rsplit('/').next().unwrap_or(norm.as_str());
-            if base.starts_with(&q) {
-                Some((0, path.as_str()))
-            } else if base.contains(&q) {
-                Some((1, path.as_str()))
-            } else if norm.contains(&q) {
-                Some((2, path.as_str()))
+            let mut normalized = path.replace('\\', "/");
+            normalized.make_ascii_lowercase();
+            if !normalized.contains(&query) {
+                return None;
+            }
+            let base = normalized.rsplit('/').next().unwrap_or(&normalized);
+            let rank = if base.starts_with(&query) {
+                0
+            } else if base.contains(&query) {
+                1
             } else {
-                None
-            }
+                2
+            };
+            Some((rank, path, index))
         })
         .collect();
-    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    matches.into_iter().map(|(_, p)| p).collect()
+    matches.sort_unstable();
+    matches.into_iter().map(|(_, _, index)| index).collect()
 }
 
 #[derive(Debug, Default)]
@@ -390,6 +249,11 @@ pub struct SkillCandidateCache {
 }
 
 impl SkillCandidateCache {
+    // Views keep displaying the previous catalog while an expired entry is refreshed.
+    pub(crate) fn latest(&self, workspace_root: &str) -> Option<&SkillCatalog> {
+        self.entries.get(&workspace_key(workspace_root)).map(|(catalog, _)| catalog)
+    }
+
     pub fn get(&self, workspace_root: &str, now: Instant) -> Option<&SkillCatalog> {
         let key = workspace_key(workspace_root);
         let (catalog, fetched_at) = self.entries.get(&key)?;

@@ -139,15 +139,12 @@ async fn builtin_workspace_tools_and_attachments() {
     )));
 
     let mut client = BackendClient::spawn(&env.home).await;
-    client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
-        .await;
+    client.setup_local(&ws, &server.base_url).await;
 
     let session_id = client
         .start_session(
             &ws,
-            "local",
-            "demo",
+            ("local", "demo"),
             None,
             "run builtin workspace checks",
             vec![json!({ "name": "pixel.png", "dataUrl": TINY_PNG_DATA_URL })],
@@ -302,8 +299,7 @@ async fn builtin_workspace_tools_and_attachments() {
     let s_disabled = client
         .start_session(
             &ws,
-            "local",
-            "demo",
+            ("local", "demo"),
             None,
             "check disabled search tools",
             vec![],
@@ -485,35 +481,21 @@ async fn mcp_reconnect_contract_drift_invalidates_prefix_and_blocks_stale_siblin
     server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "TURN2_DONE", 180, 0, 15, "end_turn")));
 
     let mut client = BackendClient::spawn(&env.home).await;
+    client.setup_local(&ws, &server.base_url).await;
     client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
-        .await;
-    client
-        .rpc_ok(
-            "mcp.save",
+        .register_node_mcp(
+            &ws,
+            "drift",
+            &app_core::display_path(&script),
             json!({
-                "workspaceRoot": ws,
-                "server": {
-                    "serverId": "drift",
-                    "startupTimeoutSec": 20,
-                    "toolTimeoutSec": 20,
-                    "transport": {
-                        "type": "stdio",
-                        "command": "node",
-                        "args": [app_core::display_path(&script)],
-                        "cwd": ws,
-                        "env": {
-                            "MCP_MODE_FILE": app_core::display_path(&mode_file),
-                            "MCP_CALLS_FILE": app_core::display_path(&calls_file),
-                            "MCP_EXITED_FILE": app_core::display_path(&exited_file)
-                        }
-                    }
-                }
+                "MCP_MODE_FILE": app_core::display_path(&mode_file),
+                "MCP_CALLS_FILE": app_core::display_path(&calls_file),
+                "MCP_EXITED_FILE": app_core::display_path(&exited_file)
             }),
         )
         .await;
 
-    let sid = client.start_session(&ws, "local", "demo", None, "turn 1", vec![], vec![]).await;
+    let sid = client.start_local(&ws, "turn 1").await;
     assert_eq!(
         client.wait_settled(&sid).await.pointer("/summary/status").and_then(Value::as_str),
         Some("completed")
@@ -594,31 +576,10 @@ async fn retired_hot_mcp_slot_invalidates_prefix_and_heals_on_next_request() {
     server.enqueue(ScriptedResponse::sse(messages_text_sse(None, "HEALED_TURN", 160, 0, 20, "end_turn")));
 
     let mut client = BackendClient::spawn(&env.home).await;
-    client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
-        .await;
-    client
-        .rpc_ok(
-            "mcp.save",
-            json!({
-                "workspaceRoot": ws,
-                "server": {
-                    "serverId": "probe",
-                    "startupTimeoutSec": 20,
-                    "toolTimeoutSec": 20,
-                    "transport": {
-                        "type": "stdio",
-                        "command": "node",
-                        "args": [app_core::display_path(&script)],
-                        "cwd": ws,
-                        "env": {}
-                    }
-                }
-            }),
-        )
-        .await;
+    client.setup_local(&ws, &server.base_url).await;
+    client.register_node_mcp(&ws, "probe", &app_core::display_path(&script), json!({})).await;
 
-    let hot = client.start_session(&ws, "local", "demo", None, "hot turn 1", vec![], vec![]).await;
+    let hot = client.start_local(&ws, "hot turn 1").await;
     assert_eq!(
         client.wait_settled(&hot).await.pointer("/summary/status").and_then(Value::as_str),
         Some("completed")
@@ -631,9 +592,7 @@ async fn retired_hot_mcp_slot_invalidates_prefix_and_heals_on_next_request() {
         serde_json::from_str(&std::fs::read_to_string(&path).expect("read mcp.json")).expect("parse");
     disk["mcpServers"]["probe"]["toolTimeoutSec"] = json!(21);
     std::fs::write(&path, serde_json::to_string_pretty(&disk).expect("serialize")).expect("write mcp.json");
-    let other = client
-        .start_session(&ws, "local", "demo", None, "refresh discovery", vec![], vec![])
-        .await;
+    let other = client.start_local(&ws, "refresh discovery").await;
     assert_eq!(
         client.wait_settled(&other).await.pointer("/summary/status").and_then(Value::as_str),
         Some("completed")

@@ -7,21 +7,50 @@ const EFFORT_ORDER: [&str; 10] = [
     "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "on",
 ];
 
-pub fn sort_reasoning_variants(variants: Option<&[String]>) -> Vec<String> {
-    let mut sorted: Vec<String> = variants.map(<[String]>::to_vec).unwrap_or_default();
+pub fn sort_reasoning_variants(variants: &[String]) -> Vec<&str> {
+    let mut sorted: Vec<_> = variants.iter().map(String::as_str).collect();
     sorted.sort_by_key(|variant| {
-        EFFORT_ORDER
-            .iter()
-            .position(|known| *known == variant.as_str())
-            .unwrap_or(EFFORT_ORDER.len())
+        EFFORT_ORDER.iter().position(|known| known == variant).unwrap_or(EFFORT_ORDER.len())
     });
     sorted
+}
+
+pub(crate) fn model_choice(
+    catalog: Option<&RedactedModelCatalog>,
+    provider: String,
+    model: String,
+    previous: Option<&String>,
+) -> ModelSelection {
+    let mut next = ModelSelection { provider, model, reasoning: None };
+    if let Some((_, model)) = catalog.and_then(|c| c.resolve_selection(&next))
+        && let Some(variants) = &model.reasoning_variants
+    {
+        next.reasoning = previous
+            .filter(|v| variants.contains(v))
+            .or_else(|| variants.iter().find(|v| v.as_str() == "high"))
+            .or_else(|| variants.iter().find(|v| v.as_str() == "medium"))
+            .or_else(|| variants.first())
+            .cloned();
+    }
+    next
 }
 
 pub struct SelectedModel<'a> {
     pub provider: &'a RedactedProvider,
     pub model: &'a RedactedModel,
     pub effort: Option<&'a str>,
+}
+
+impl SelectedModel<'_> {
+    pub(crate) fn matches(&self, provider: &RedactedProvider, model: &RedactedModel) -> bool {
+        self.provider.provider_id == provider.provider_id && self.model.model_id == model.model_id
+    }
+
+    pub(crate) fn effort_options(&self) -> (Vec<&str>, usize) {
+        let variants = sort_reasoning_variants(self.model.reasoning_variants.as_deref().unwrap_or_default());
+        let index = self.effort.and_then(|e| variants.iter().position(|v| *v == e)).unwrap_or(0);
+        (variants, index)
+    }
 }
 
 pub fn selected_model<'a>(

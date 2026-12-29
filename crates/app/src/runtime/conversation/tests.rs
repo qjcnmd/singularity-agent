@@ -1,25 +1,17 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
-use agent::agent::{AgentEvent, PrefixCache, QueuedInput, SessionHandles, SteeringInboxHandle, UserInput};
+use agent::agent::{AgentEvent, PrefixCache, QueuedInput, UserInput};
 use agent::session::{SessionStore, SessionWriter};
-use mcp::McpManager;
-use model::ModelConfigManager;
 use protocol::{
     ContextGroup, ContextModule, ModelSelection, ProviderApiProtocol, RedactedModel, RedactedModelCatalog,
     RedactedProvider, RedactedWebSearchConfig, SessionOperation, StreamEnvelope, StreamEvent, TurnEvent,
-    TurnStatus,
 };
 use tokio::sync::{mpsc, oneshot};
-use tokio_util::sync::CancellationToken;
 
-use super::activity::Activity;
-use super::actor::{ConversationResources, LifecyclePhase, SessionActor, WorkerKind};
-use super::state::{ConversationState, TurnLifecycle};
+use super::actor::{LifecyclePhase, SessionActor, WorkerKind};
 use super::turn::OperationSettlement;
-use super::view::ConversationView;
-use super::{Command, SessionCommand};
+use super::{AfterWrite, AppServices, Command, Immediate, Operation};
 use crate::desktop::stream_hub::{LIFECYCLE_RESERVE, StreamHub};
 
 struct TempDir(PathBuf);
@@ -68,53 +60,18 @@ fn build_actor(tag: &str, selection: ModelSelection) -> TestActor {
     std::fs::create_dir_all(&cwd).expect("create workspace");
 
     let store = SessionStore::open(&home).expect("open session store");
-    let session = store
-        .create(&cwd, uuid::Uuid::now_v7(), selection.clone(), Vec::new())
-        .expect("create session");
-    let data = session.data();
-    let thread_id = data.session_id().to_owned();
-    let cwd_string = data.cwd_string();
-    let view = ConversationView::from_session(data, 0);
-    let writer = SessionWriter::new(session);
-    let prefix_cache = Arc::new(PrefixCache::default());
-    let steering_inbox = SteeringInboxHandle::default();
-    let handles = SessionHandles {
-        collaboration: Default::default(),
-        bash_tasks: agent::tools::BashTasks::new(writer.clone(), Arc::new(|_| {}), Arc::new(|_| {})),
-        session: writer.clone(),
-        models: Arc::new(ModelConfigManager::open(home.clone())),
-        mcp: Arc::new(McpManager::open(home.clone())),
-        prefix_cache: Arc::clone(&prefix_cache),
-        file_reads: Arc::new(agent::tools::FileReadTracker::default()),
-        steering_inbox: steering_inbox.clone(),
-    };
-    let resources = Arc::new(ConversationResources {
-        cwd: cwd_string,
-        disabled_modules: Vec::new(),
-        home: home.clone(),
-        handles,
-        steering_inbox,
-        interactive_ui: true,
-    });
+    let session = store.create(&cwd, uuid::Uuid::now_v7(), selection, Vec::new()).expect("create session");
     let (tx, stream_rx) = mpsc::channel::<StreamEnvelope>(LIFECYCLE_RESERVE + 32);
-    let (mailbox, mailbox_rx) = mpsc::unbounded_channel();
-    let actor = SessionActor::new(
-        thread_id.clone(),
-        StreamHub::new(tx, None),
-        resources,
-        mailbox.clone(),
-        Arc::new(AtomicBool::new(true)),
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        ConversationState::new(selection, Some(32_000)),
-        view,
-    );
+    let services = AppServices::new(store, home.clone(), StreamHub::new(tx, None), true);
+    let (mut actor, mailbox_rx) = SessionActor::prepare(session, &services);
+    actor.state.last_context_window = Some(32_000);
     TestActor {
         _tmp: tmp,
         home,
-        thread_id,
-        writer,
-        prefix_cache,
-        mailbox,
+        thread_id: actor.resources.thread_id.clone(),
+        writer: actor.resources.handles.session.clone(),
+        prefix_cache: Arc::clone(&actor.resources.handles.prefix_cache),
+        mailbox: actor.mailbox.clone(),
         mailbox_rx,
         stream_rx,
         actor,
@@ -128,10 +85,10 @@ fn queue_user_input(actor: &SessionActor, text: &str) {
         Vec::new(),
         Vec::new(),
         std::path::Path::new(&actor.resources.cwd),
-        &actor.resources.home,
+        &actor.resources.config.instruction_home,
     )
     .expect("build queued input");
-    actor.resources.steering_inbox.enqueue(QueuedInput::new(input));
+    actor.resources.handles.steering_inbox.enqueue(QueuedInput::new(input));
 }
 
 #[tokio::test]
@@ -144,24 +101,22 @@ async fn failed_manual_compaction_keeps_queued_user_input() {
     let TestActor { mut actor, writer, .. } = build_actor("manual-compaction-failure", selection);
     queue_user_input(&actor, "queued during manual compaction");
     actor.state.auto_resume = true;
-    actor.state.turn = TurnLifecycle::ManualCompaction {
-        token: CancellationToken::new(),
-        user_stopped: Arc::new(AtomicBool::new(false)),
-        activity: Activity::default(),
-    };
+    actor.begin_operation(Operation::new(SessionOperation::Compaction, actor.state.model.clone()));
     // Keep the actor from immediately starting the next turn; this test observes the queue only.
     actor.lifecycle = LifecyclePhase::Quiesced;
     let summary_snapshot = writer.read_async(agent::session::SessionData::summary_snapshot).await;
     actor.settle(
         SessionOperation::Compaction,
-        OperationSettlement::without_terminal(Err(protocol::TurnErrorDetail {
-            message: "manual compaction failed".into(),
-            item_id: None,
-        })),
-        summary_snapshot,
+        OperationSettlement {
+            summary_snapshot,
+            terminal: Err(protocol::TurnErrorDetail {
+                message: "manual compaction failed".into(),
+                item_id: None,
+            }),
+        },
     );
     assert!(
-        actor.resources.steering_inbox.has_user_input(),
+        actor.resources.handles.steering_inbox.has_user_input(),
         "failed manual compaction must keep input queued during the operation"
     );
     assert!(actor.state.auto_resume, "queued input stays eligible to resume");
@@ -177,36 +132,26 @@ async fn abort_keeps_queued_input_during_manual_compaction_and_pauses_resume_dur
     let TestActor { mut actor, .. } = build_actor("manual-compaction-abort", selection);
     queue_user_input(&actor, "queued while compacting");
     actor.state.auto_resume = true;
-    let token = CancellationToken::new();
-    actor.state.turn = TurnLifecycle::ManualCompaction {
-        token: token.clone(),
-        user_stopped: Arc::new(AtomicBool::new(false)),
-        activity: Activity::default(),
-    };
+    let operation =
+        actor.begin_operation(Operation::new(SessionOperation::Compaction, actor.state.model.clone()));
     actor.abort().expect("abort manual compaction");
-    assert!(token.is_cancelled());
+    assert!(operation.token.is_cancelled());
+    assert!(operation.user_stopped());
     assert!(
-        actor.resources.steering_inbox.has_user_input(),
+        actor.resources.handles.steering_inbox.has_user_input(),
         "aborting manual compaction must not discard queued user input"
     );
     assert!(actor.state.auto_resume);
 
-    actor.state.turn = TurnLifecycle::Turn {
-        turn_id: "turn".into(),
-        compacting: false,
-        token: CancellationToken::new(),
-        user_stopped: Arc::default(),
-        questions: Arc::default(),
-        activity: Activity::default(),
-    };
+    actor.begin_operation(Operation::new(SessionOperation::Turn, actor.state.model.clone()));
     actor.abort().expect("abort main turn");
-    let inbox = &actor.resources.steering_inbox;
+    let inbox = &actor.resources.handles.steering_inbox;
     assert!(!inbox.has_user_input());
     inbox.enqueue(QueuedInput::background("late-result".into()));
-    actor.state.turn = TurnLifecycle::Idle;
+    actor.state.turn = None;
     actor.begin_pending_operation();
-    assert!(!actor.state.turn.is_busy());
-    assert!(!actor.resources.steering_inbox.is_empty());
+    assert!(actor.state.turn.is_none());
+    assert!(!actor.resources.handles.steering_inbox.is_empty());
 }
 
 #[tokio::test]
@@ -216,38 +161,38 @@ async fn shutdown_waits_for_auxiliary_workers_to_finish() {
         model: "demo".into(),
         reasoning: None,
     };
-    let TestActor { _tmp, mailbox, mailbox_rx, actor, .. } = build_actor("quiesce-auxiliary", selection);
-    let (started_tx, started_rx) = oneshot::channel();
+    let TestActor { _tmp, mailbox, mailbox_rx, mut actor, .. } = build_actor("quiesce-auxiliary", selection);
     let (release_tx, release_rx) = oneshot::channel();
-    mailbox
-        .send(Command::Internal(Box::new(move |actor| {
-            actor.spawn_worker(WorkerKind::Auxiliary, async move {
-                let _ = started_tx.send(());
-                let _ = release_rx.await;
-            });
-        })))
-        .expect("spawn auxiliary worker");
+    actor.workers.spawn(WorkerKind::Auxiliary, async move {
+        let _ = release_rx.await;
+    });
     let actor_task = tokio::spawn(actor.run(mailbox_rx));
-    started_rx.await.expect("auxiliary worker started");
 
+    let (quiesce_tx, mut quiesce_rx) = oneshot::channel();
+    mailbox.send(Command::shutdown(false, Some(quiesce_tx))).expect("request quiesce");
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+    mailbox.send(Command::shutdown(true, Some(shutdown_tx))).expect("request shutdown");
+    let (barrier, reached) = oneshot::channel();
     mailbox
-        .send(Command::Domain(SessionCommand::Shutdown { exit: true, reply: Some(shutdown_tx) }))
-        .expect("request shutdown");
-    let early = tokio::time::timeout(std::time::Duration::from_millis(120), &mut shutdown_rx).await;
-    assert!(early.is_err(), "quiesce must not finish while an auxiliary worker still holds files");
+        .send(Command::new(Immediate, move |actor| {
+            assert!(actor.lifecycle.is_shutting_down());
+            assert!(!actor.workers.pending().any(|kind| matches!(kind, WorkerKind::BackgroundShutdown)));
+            let _ = barrier.send(());
+        }))
+        .expect("enqueue shutdown barrier");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        reached.await.expect("both shutdown requests handled");
+        for reply in [&mut quiesce_rx, &mut shutdown_rx] {
+            assert!(matches!(reply.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        }
 
-    release_tx.send(()).expect("release auxiliary worker");
-    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), shutdown_rx)
-        .await
-        .expect("shutdown completes once auxiliary worker drains")
-        .expect("shutdown reply");
-    assert!(reply.is_ok(), "shutdown failed: {reply:?}");
-    tokio::time::timeout(std::time::Duration::from_secs(2), actor_task)
-        .await
-        .expect("actor exits")
-        .expect("actor task");
-    let _ = _tmp;
+        release_tx.send(()).expect("release auxiliary worker");
+        assert_eq!(shutdown_rx.await.expect("shutdown reply"), Ok(()));
+        assert_eq!(quiesce_rx.await.expect("quiesce reply"), Ok(()));
+        actor_task.await.expect("actor exits");
+    })
+    .await
+    .expect("shutdown completes once auxiliary worker drains");
 }
 
 #[tokio::test]
@@ -336,7 +281,7 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
         let mailbox = mailbox.clone();
         async move {
             let (tx, rx) = oneshot::channel();
-            mailbox.send(Command::Domain(SessionCommand::Read { reply: tx })).expect("read");
+            mailbox.send(Command::new(AfterWrite, move |actor| actor.read(tx))).expect("read");
             rx.await.expect("recv").expect("read ok").runtime
         }
     };
@@ -344,30 +289,17 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
         let mailbox = mailbox.clone();
         async move {
             let (tx, rx) = oneshot::channel();
-            mailbox
-                .send(Command::Domain(SessionCommand::UpdateSettings {
-                    selection,
-                    context_window,
-                    reply: tx,
-                }))
-                .expect("update");
+            mailbox.send(Command::update_settings(selection, context_window, tx)).expect("update");
             rx.await.expect("recv").expect("update ok");
         }
     };
 
     let (busy_tx, busy_rx) = oneshot::channel();
     mailbox
-        .send(Command::Internal(Box::new(move |actor| {
-            actor.state.turn = TurnLifecycle::Turn {
-                turn_id: "turn-1".into(),
-                compacting: false,
-                token: CancellationToken::new(),
-                user_stopped: Arc::new(AtomicBool::new(false)),
-                questions: Arc::default(),
-                activity: Activity::default(),
-            };
+        .send(Command::new(Immediate, move |actor| {
+            actor.begin_operation(Operation::new(SessionOperation::Turn, actor.state.model.clone()));
             let _ = busy_tx.send(());
-        })))
+        }))
         .expect("mark busy");
     busy_rx.await.expect("busy applied");
 
@@ -421,11 +353,11 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
         })
     };
     mailbox
-        .send(Command::Domain(SessionCommand::InvalidatePrefix { catalog: Some(catalog("high")) }))
+        .send(Command::invalidate_prefix(Some(catalog("high"))))
         .expect("refresh keyless provider");
     assert_eq!(read_runtime().await.pending_selection.as_ref(), Some(&next_a));
     mailbox
-        .send(Command::Domain(SessionCommand::InvalidatePrefix { catalog: Some(catalog("low")) }))
+        .send(Command::invalidate_prefix(Some(catalog("low"))))
         .expect("invalidate catalog with dropped reasoning variant");
     assert_eq!(read_runtime().await.pending_selection, None);
 
@@ -437,25 +369,15 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
     let gen_before = prefix_cache.generation();
     let (rename_tx, rename_rx) = oneshot::channel();
     mailbox
-        .send(Command::Internal(Box::new(move |actor| {
-            actor.handle_command(SessionCommand::Rename {
-                name: "Renamed while busy".into(),
-                reply: rename_tx,
-            });
+        .send(Command::new(Immediate, move |actor| {
+            actor.handle_command(Command::rename("Renamed while busy".into(), rename_tx));
             assert!(actor.is_writing());
-            actor.handle_command(SessionCommand::InvalidatePrefix { catalog: Some(invalidated) });
+            actor.handle_command(Command::invalidate_prefix(Some(invalidated)));
             assert!(actor.state.pending_model.is_none());
-            actor.handle_command(SessionCommand::UpdateSettings {
-                selection: queued,
-                context_window: 128_000,
-                reply: update_tx,
-            });
-            actor.settle(
-                SessionOperation::Turn,
-                OperationSettlement::without_terminal(Ok(TurnStatus::Stopped)),
-                summary_snapshot,
-            );
-        })))
+            actor.handle_command(Command::update_settings(queued, 128_000, update_tx));
+            actor
+                .settle(SessionOperation::Turn, OperationSettlement { summary_snapshot, terminal: Ok(None) });
+        }))
         .expect("overlap rename and settle");
     update_rx.await.expect("update recv").expect("update ok");
     rename_rx.await.expect("rename recv").expect("rename ok");
@@ -466,9 +388,7 @@ async fn queued_model_selection_while_busy_commits_on_settle_and_cancels_when_re
     assert_ne!(prefix_cache.generation(), gen_before);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    mailbox
-        .send(Command::Domain(SessionCommand::Shutdown { exit: true, reply: Some(shutdown_tx) }))
-        .expect("shutdown");
+    mailbox.send(Command::shutdown(true, Some(shutdown_tx))).expect("shutdown");
     shutdown_rx.await.expect("shutdown recv").expect("shutdown ok");
     actor_task.await.expect("actor exits cleanly");
 
@@ -533,7 +453,7 @@ async fn history_projector_tracks_successful_todo_results_only() {
             title: None,
             status: None,
         };
-        let history = projector.snapshot(&summary);
+        let history = projector.snapshot(&summary).expect("valid history");
         history
             .turns
             .iter()
@@ -600,6 +520,11 @@ async fn history_projector_tracks_successful_todo_results_only() {
     let (cleared_todos, _) = snapshot(&projector);
     assert_eq!(cleared_todos, Some(Vec::new()));
 
+    let error = projector
+        .apply_committed_entry(&todo_result("orphan", false))
+        .expect_err("missing call invalidates the projection");
+    assert_eq!(projector.turns().expect_err("invalid history").to_string(), error.to_string());
+
     let selection = ModelSelection {
         provider: "local".into(),
         model: "demo".into(),
@@ -612,7 +537,13 @@ async fn history_projector_tracks_successful_todo_results_only() {
         ("repeat", expected, false),
         ("clear", Vec::new(), true),
     ] {
-        actor.apply_committed_entry(&todo_call(id, json!({ "todos": items })), None);
+        let args = json!({ "todos": items });
+        let args = if id == "create" {
+            args.to_string().into()
+        } else {
+            args
+        };
+        actor.apply_committed_entry(&todo_call(id, args), None);
         assert!(stream_rx.try_recv().is_err());
         let entry = todo_result(id, false);
         let SessionEntry::Message { message, .. } = &entry else {

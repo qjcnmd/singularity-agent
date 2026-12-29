@@ -3,12 +3,11 @@ use rune::{Color, Cursor, El, TextEdit, TextStyle, col, el, row, text};
 use rune_kit::{Kit, TextArea, TextInput};
 
 use crate::icons::{ARROW_LEFT, CHEVRON_RIGHT, REFRESH_CW, SEARCH, lucide};
-use crate::state::AppStore;
 use crate::state::copy::workspace_name;
-use crate::state::workspace::workspace_key;
+use crate::state::workspace::{SkillDetail, workspace_key};
+use crate::state::{AppStore, PendingAction};
 use crate::theme::{RADIUS_LG, RADIUS_PILL, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
 use crate::ui::CachedTheme;
-use crate::ui::primitives::skills_cache_read_instant;
 
 use super::{SettingsAction, SettingsUi, lbl, primary_button, settings_card, settings_error_retry, text_btn};
 
@@ -23,14 +22,10 @@ pub(crate) fn skills_section_view<S: 'static>(
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
     let (tokens, kit) = (&theme.tokens, &theme.kit);
-    let root = store
-        .active_workspace()
-        .map(str::to_owned)
-        .or_else(|| store.workspaces().first().map(|w| w.root.clone()));
-    if let Some(ref skill) = ui.selected_skill {
-        return skill_detail_view(skill, root.as_deref(), store, theme, ui, on_action);
+    if let Some(skill) = &store.ui.selected_skill {
+        return skill_detail_view(skill, store, theme, ui, on_action);
     }
-    let catalog = root.as_deref().and_then(|r| store.backend.skills.get(r, skills_cache_read_instant()));
+    let catalog = store.settings_workspace().and_then(|r| store.backend.skills.latest(r));
     let skill_loading = ui.skill_loading;
     let r_act = on_action.clone();
     let refresh_btn = el()
@@ -182,20 +177,14 @@ pub(crate) fn skills_section_view<S: 'static>(
 }
 
 pub(super) fn skill_detail_view<S: 'static>(
-    skill: &SkillMetadata,
-    root: Option<&str>,
+    skill: &SkillDetail,
     store: &AppStore,
     theme: &CachedTheme,
     ui: &SettingsUi,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
 ) -> El {
     let (tokens, syn_theme, md_style) = (&theme.tokens, &theme.syntax_theme, &theme.markdown_style);
-    let doc = root.and_then(|r| {
-        store
-            .backend
-            .open_documents
-            .get(&crate::state::workspace::workspace_doc_key(r, &skill.path))
-    });
+    let (doc, doc_err) = store.document_and_error(&skill.workspace, &skill.path);
     let (b_act, t_act) = (on_action.clone(), on_action.clone());
     let mut nav = row()
         .w_full()
@@ -240,14 +229,6 @@ pub(super) fn skill_detail_view<S: 'static>(
                     .wrap_anywhere(),
             ),
     );
-    let doc_err = root
-        .and_then(|r| {
-            store
-                .pending
-                .failed_file_tabs
-                .get(&crate::state::workspace::workspace_doc_key(r, &skill.path))
-        })
-        .or(ui.skill_error.as_ref());
     if let Some(d) = doc {
         let body = if ui.skill_show_source {
             code_view(&d.content, "markdown", tokens, syn_theme)
@@ -255,7 +236,7 @@ pub(super) fn skill_detail_view<S: 'static>(
             markdown_document_view(&d.content, true, md_style)
         };
         page = page.child(el().w_full().min_w(0.0).scroll_x().child(body));
-    } else if let Some(err) = doc_err {
+    } else if let Some(err) = doc_err.or(ui.skill_error.as_deref()) {
         page = page.child(settings_error_retry(err, "重试", tokens, move |s| {
             on_action(s, SettingsAction::RetrySkillDetail);
         }));
@@ -284,43 +265,47 @@ pub(crate) fn instructions_section_view<S: 'static>(
         .child(tab_pill("全局".into(), ui.instructions_target.is_none(), tokens, move |s| {
             g_act(s, SettingsAction::SelectInstructionsTarget(None));
         }));
+    let lookup = ui.instructions_key();
     for ws in store.workspaces() {
         let key = workspace_key(&ws.root);
         let raw_root = ws.root.clone();
-        let active = ui.instructions_target.as_deref().map(workspace_key).as_deref() == Some(key.as_str());
+        let active = lookup.as_ref() == Some(&key);
         let act = on_action.clone();
         tabs = tabs.child(tab_pill(workspace_name(ws), active, tokens, move |s| {
             act(s, SettingsAction::SelectInstructionsTarget(Some(raw_root.clone())));
         }));
     }
-    let lookup = ui.instructions_target.as_deref().map(workspace_key);
-    let dkey = lookup.clone().unwrap_or_else(|| "global".into());
     let saved = store.backend.instructions.get(&lookup);
-    let fallback = TextEdit::new(saved.map_or("", |d| d.content.as_str()));
-    let draft = ui.instructions_drafts.get(&dkey).map_or(&fallback, |d| &d.editor);
+    let fallback;
+    let draft = if let Some(draft) = ui.instructions_drafts.get(&lookup) {
+        &draft.editor
+    } else {
+        fallback = TextEdit::new(saved.map_or("", |d| d.content.as_str()));
+        &fallback
+    };
     let dirty = saved.is_some_and(|d| draft.text != d.content);
-    let dkey_e = dkey;
-    let saving = store.pending.instructions_save_seq.is_some();
+    let saving = store.is_pending(&PendingAction::SaveInstructions(lookup.clone()));
+    let error = store.pending.instructions_errors.get(&lookup);
     let editor = TextArea::new(draft)
         .label("自定义指令内容")
         .plain()
         .return_inserts_newline(true)
-        .disabled(saved.is_none() || ui.instructions_loading)
+        .disabled(saved.is_none())
         .rows(20)
         .max_height(340.0)
         .scroll_bar(true)
-        .on_edit_opt(move |s: &mut S| on_ui(s).instructions_drafts.get_mut(&dkey_e).map(|d| &mut d.editor))
+        .on_edit_opt(move |s: &mut S| on_ui(s).instructions_drafts.get_mut(&lookup).map(|d| &mut d.editor))
         .build(kit)
         .w_full();
 
-    let inst_path = saved.map_or(if ui.instructions_loading { "" } else { "—" }, |d| d.path.as_str());
+    let inst_path = saved.map_or(if error.is_some() { "—" } else { "" }, |d| d.path.as_str());
     let mut path_el =
         text(inst_path).font(TextStyle::new(11.5, 400.0).mono()).color(tokens.ink_soft).truncate();
     if let Some(doc) = saved {
         path_el = path_el.help_when_truncated(doc.path.as_str());
     }
     let mut card = col().w_full().min_w(0.0).px(14.0).py(12.0).gap(12.0).child(path_el);
-    if let Some(ref err) = ui.instructions_error {
+    if let Some(err) = error {
         card = card.child(
             col()
                 .w_full()
@@ -332,7 +317,7 @@ pub(crate) fn instructions_section_view<S: 'static>(
         .child(editor)
         .child(row().w_full().center_y().child(el().grow(1.0)).child(primary_button(
             "保存",
-            !dirty || saving || ui.instructions_loading,
+            !dirty || saving,
             tokens,
             move |s| on_action(s, SettingsAction::SaveInstructions),
         )));

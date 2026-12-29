@@ -6,20 +6,16 @@ mod sidebar;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeSet;
-use std::time::Instant;
-
 use protocol::{HistoryItem, HistoryMessageRole};
 use rune::TextEdit;
 
-use crate::state::drafts::{InputTriggerKind, filter_file_candidates, filter_skill_candidates};
-use crate::state::execution::SessionContext;
+use crate::state::pending::ReadStatus;
 use crate::state::prefs::ViewportAnchor;
-use crate::state::workspace::{FileTab, normalize_path, workspace_doc_key, workspace_key};
+use crate::state::workspace::workspace_key;
 use crate::state::{PendingAction, TimelineItem, TimelineRow};
 
 use super::annotations::{AnnotationsAction, apply_annotations_action};
-use super::composer::{ComposerAction, active_composer_trigger, insert_trigger_candidate};
+use super::composer::{ComposerAction, active_composer_trigger, replace_input_range};
 use super::conversation::QuestionCardEvent;
 use super::conversation::{ConversationAction, apply_conversation_action};
 use super::diagram_viewer::{DiagramViewerAction, apply_diagram_action};
@@ -27,11 +23,9 @@ use super::file_panel::FilePanelAction;
 use super::header::HeaderAction;
 use super::model_picker::ModelPickerAction;
 use super::right_rail::RightRailAction;
-use super::settings::{McpTransportKind, SettingsAction, SettingsSection};
+use super::settings::{SettingsAction, SettingsSection};
 use super::sidebar::{SidebarAction, SidebarContextMenu};
-use super::{
-    DeleteDialogState, DesktopApp, ImageLightboxState, RemoveWorkspaceDialogState, image_content_hash,
-};
+use super::{DesktopApp, ImageLightboxState, RemovalDialog, RemovalTarget};
 
 pub use images::ImageCacheUi;
 use images::{ensure_images_loaded, sync_active_draft_thumbnails, sync_decoded_images};
@@ -43,33 +37,9 @@ pub(crate) use composer::{rect_close, sync_picker_effort};
 pub use panels::{handle_file_panel, handle_right_rail};
 pub(crate) use panels::{open_subagent_tab, sync_right_rail_open};
 pub use settings::handle_settings;
-pub use sidebar::{handle_header, handle_sidebar, submit_delete_session, submit_remove_workspace};
-
-fn sync_dialog<T>(
-    slot: &mut Option<T>,
-    store: &crate::state::AppStore,
-    action: impl FnOnce(&T) -> crate::state::PendingAction,
-    pending: impl Fn(&mut T) -> &mut bool,
-    error: impl Fn(&mut T) -> &mut Option<String>,
-) {
-    let Some(dlg) = slot.as_mut() else {
-        return;
-    };
-    if !*pending(dlg) {
-        return;
-    }
-    let pending_action = action(dlg);
-    if store.is_pending(&pending_action) {
-        return;
-    }
-    *pending(dlg) = false;
-    let orig = pending_action.origin();
-    if let Some(err) = store.pending.action_errors.get(&orig) {
-        *error(dlg) = Some(err.clone());
-    } else {
-        *slot = None;
-    }
-}
+use settings::open_settings_section;
+pub(super) use sidebar::submit_removal;
+pub use sidebar::{handle_header, handle_sidebar};
 
 fn search_row<'a>(rows: &'a [TimelineRow], entry_id: &str, query: &str) -> Option<(&'a str, bool)> {
     // The search index combines text blocks. History gives each block its own row.
@@ -176,9 +146,9 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
     app.sync_math_awake();
 
     if let Some(bootstrap) = app.store.backend.sync.bootstrap.as_ref() {
-        let valid_ws_keys: BTreeSet<String> =
-            bootstrap.workspaces.iter().map(|w| workspace_key(&w.root)).collect();
-        app.sidebar.expanded_workspaces.retain(|r| valid_ws_keys.contains(&workspace_key(r)));
+        app.sidebar
+            .expanded_workspaces
+            .retain(|root| bootstrap.sessions_by_workspace.contains_key(&workspace_key(root)));
     }
 
     for comp in std::mem::take(&mut app.store.pending.rewind_completions) {
@@ -197,109 +167,37 @@ pub fn sync_after_state_change(app: &mut DesktopApp) {
         }
     }
 
-    refresh_composer_candidates(app);
     app.composer.close_empty_group_popover(&app.store, app.reduced_motion.get());
     sync_picker_effort(app, true);
 
     if settings::sync_settings_after_state_change(app) {
-        refresh_context_preview(app);
+        app.store.refresh_context_preview(app.bridge.as_ref());
     }
     if let Some(session) = app.store.backend.sync.session.as_mut()
         && std::mem::take(&mut session.compaction_committed)
     {
         app.right_rail.compact_confirming = false;
     }
-    sync_dialog(
-        &mut app.delete_dialog,
-        &app.store,
-        |d| crate::state::PendingAction::DeleteSession(d.session_id.clone()),
-        |d| &mut d.pending,
-        |d| &mut d.error,
-    );
-    sync_dialog(
-        &mut app.remove_workspace_dialog,
-        &app.store,
-        |d| crate::state::PendingAction::RemoveWorkspace(d.workspace.root.clone()),
-        |d| &mut d.pending,
-        |d| &mut d.error,
-    );
-
-    let open_docs = &app.store.backend.open_documents;
-    let failed_docs = &app.store.pending.failed_file_tabs;
-    let tabs = &app.store.backend.file_tabs.tabs;
-    let open_tab_ids: BTreeSet<String> = tabs.iter().map(|t| t.id().to_owned()).collect();
-    app.file_panel.prune_tabs(&open_tab_ids);
-    for tab in tabs {
-        if let FileTab::File { id, cwd, path, .. } = tab {
-            let key = workspace_doc_key(cwd, path);
-            if let Some(err) = failed_docs.get(&key) {
-                app.file_panel.loading_tabs.remove(id);
-                app.file_panel.tab_errors.insert(id.clone(), err.clone());
-            } else if open_docs.contains_key(&key) {
-                app.file_panel.loading_tabs.remove(id);
-                app.file_panel.tab_errors.remove(id);
-            }
+    if let Some(dialog) = app.removal_dialog.as_ref()
+        && dialog.submitted
+    {
+        let action = dialog.target.action();
+        if !app.store.is_pending(&action) && !app.store.pending.action_errors.contains_key(&action) {
+            app.removal_dialog = None;
         }
     }
-    app.file_panel.loading_tabs.retain(|id| {
-        tabs.iter().any(|t| match t {
-            FileTab::File { id: tid, cwd, path, .. } if tid == id => {
-                let key = workspace_doc_key(cwd, path);
-                !open_docs.contains_key(&key) && !failed_docs.contains_key(&key)
-            }
-            _ => false,
-        })
-    });
-}
-
-pub(super) fn settings_workspace(app: &DesktopApp) -> Option<String> {
-    app.store
-        .active_workspace()
-        .map(str::to_owned)
-        .or_else(|| app.store.workspaces().first().map(|w| w.root.clone()))
-}
-
-pub(super) fn workspace_changes_version(app: &DesktopApp, ws: &str) -> String {
-    let ws_key = workspace_key(ws);
-    let mut mutating = 0usize;
-    let mut fact_count = 0usize;
-    let mut phase = "idle";
-    if let Some(session) = app.store.backend.sync.session.as_ref()
-        && workspace_key(&session.summary.cwd) == ws_key
-    {
-        fact_count = session.facts.len();
-        phase = match session.runtime.phase {
-            protocol::SessionPhase::Idle => "idle",
-            protocol::SessionPhase::Running => "running",
-            protocol::SessionPhase::Compacting => "compacting",
-            protocol::SessionPhase::Stopping => "stopping",
-        };
-        mutating = app.store.timeline_summary().completed_mutations;
-    }
-    let bg_sig = app.store.active_background_tasks().len();
-    let finished_agents = app
-        .store
-        .backend
-        .sync
-        .session
-        .as_ref()
-        .map_or(0, |s| s.subagents.iter().filter(|agent| !agent.state.is_active()).count());
-    format!("{phase}:{fact_count}:{mutating}:{bg_sig}:{finished_agents}")
-}
-
-pub(super) fn refresh_context_preview(app: &mut DesktopApp) {
-    app.store.refresh_context_preview(app.bridge.as_ref());
 }
 
 pub fn resync_all(app: &mut DesktopApp) {
     app.store.backend.workspace_changes.clear(None);
-    app.store.backend.changes_version_by_ws.clear();
     app.store.backend.context_preview.clear();
-    app.store.pending.context_preview_req_seq.clear();
-    app.store.pending.context_preview_errors.clear();
-    app.store.pending.failed_file_tabs.clear();
+    app.store.pending.context_previews.clear();
+    let documents = &app.store.backend.open_documents;
+    app.store
+        .pending
+        .file_reads
+        .retain(|key, status| matches!(status, ReadStatus::Loading(_)) || documents.contains_key(key));
     app.images.clear_all_failures();
-    app.file_panel.tab_errors.clear();
     if let Some(bridge) = app.bridge.as_ref() {
         app.store.resync(bridge);
     }
@@ -320,160 +218,10 @@ pub fn ensure_data_loaded(app: &mut DesktopApp) {
         return;
     };
     app.store.sync_subagent_detail(bridge);
+    if app.right_rail.context_open {
+        app.store.ensure_session_context(bridge);
+    }
+    app.store.ensure_workspace_data(bridge);
+    app.store.ensure_file_tab(bridge);
     ensure_images_loaded(app);
-    ensure_session_context_loaded(app);
-    ensure_active_workspace_data_loaded(app);
-    ensure_active_file_tab_loaded(app);
-}
-
-fn ensure_session_context_loaded(app: &mut DesktopApp) {
-    if app.store.status_panel_open()
-        && app.right_rail.context_open
-        && let Some(session) = app.store.backend.sync.session.as_mut()
-        && session.runtime.phase == protocol::SessionPhase::Idle
-        && session.context == SessionContext::Missing
-        && let Some(bridge) = app.bridge.as_ref()
-    {
-        let sid = session.summary.thread_id.clone();
-        let request_id = bridge.next_request_id();
-        session.context = SessionContext::Loading(request_id);
-        bridge.inspect_session_context(sid, request_id);
-    }
-}
-
-fn ensure_active_file_tab_loaded(app: &mut DesktopApp) {
-    let Some(tab) = app.store.backend.file_tabs.active_tab().cloned() else {
-        return;
-    };
-    match tab {
-        FileTab::Subagent { .. } => {}
-        FileTab::Changes { cwd, focus_path, .. } => {
-            if app.store.active_workspace().is_none_or(|ws| workspace_key(ws) != workspace_key(&cwd)) {
-                panels::request_changes(app, &cwd, false);
-            }
-            if let Some(path) = focus_path {
-                app.store.backend.workspace_changes.set_expanded(&cwd, &path, true);
-                if app.store.backend.workspace_changes.diff_error(&cwd, &path).is_none() {
-                    panels::request_diff(app, cwd, path, false);
-                }
-            }
-        }
-        FileTab::File { id, cwd, path, .. } => {
-            let norm = normalize_path(&path);
-            let doc_key = workspace_doc_key(&cwd, &norm);
-            if !app.store.backend.open_documents.contains_key(&doc_key)
-                && !app.store.pending.failed_file_tabs.contains_key(&doc_key)
-                && !app.file_panel.loading_tabs.contains(&id)
-            {
-                app.file_panel.loading_tabs.insert(id);
-                if let Some(bridge) = app.bridge.as_ref() {
-                    bridge.read_text_file(cwd, norm);
-                }
-            }
-        }
-    }
-}
-
-fn ensure_active_workspace_data_loaded(app: &mut DesktopApp) {
-    let Some(ws) = app.store.active_workspace().map(str::to_owned) else {
-        return;
-    };
-    let ws_key = workspace_key(&ws);
-    if (app.store.status_panel_open() || app.store.active_session_id().is_none())
-        && !app.store.pending.context_preview_req_seq.contains_key(&ws_key)
-        && !app.store.backend.context_preview.contains_key(&ws_key)
-        && !app.store.pending.context_preview_errors.contains_key(&ws_key)
-    {
-        let seq = app.store.begin_context_preview(&ws);
-        if let Some(bridge) = app.bridge.as_ref() {
-            bridge.context_preview(ws.clone(), seq);
-        }
-    }
-    let ver = workspace_changes_version(app, &ws);
-    let stale =
-        app.store.backend.changes_version_by_ws.get(&ws_key).map(String::as_str) != Some(ver.as_str());
-    if stale {
-        app.store.backend.changes_version_by_ws.insert(ws_key, ver);
-    }
-    panels::request_changes(app, &ws, stale);
-}
-
-pub(super) fn refresh_composer_candidates(app: &mut DesktopApp) {
-    let Some(trig) = active_composer_trigger(&app.composer) else {
-        app.composer.skill_candidates.clear();
-        app.composer.file_candidates.clear();
-        return;
-    };
-    let ws = app.store.active_workspace().map(str::to_owned);
-    let now = Instant::now();
-    match trig.kind {
-        InputTriggerKind::Skill => {
-            app.composer.file_candidates.clear();
-            let catalog = ws.as_deref().and_then(|r| app.store.backend.skills.get(r, now));
-            app.composer.skill_candidates = catalog
-                .map(|c| filter_skill_candidates(c, &trig.query).into_iter().cloned().collect())
-                .unwrap_or_default();
-        }
-        InputTriggerKind::File => {
-            app.composer.skill_candidates.clear();
-            let changed: Vec<String> = ws
-                .as_deref()
-                .and_then(|r| app.store.backend.workspace_changes.latest_changed_files(r))
-                .map(|files| files.iter().map(|f| f.path.clone()).collect())
-                .unwrap_or_default();
-            app.composer.file_candidates =
-                filter_file_candidates(&changed, &trig.query).into_iter().map(str::to_owned).collect();
-        }
-    }
-}
-
-pub(super) fn open_settings_section(app: &mut DesktopApp, section: SettingsSection) {
-    app.store.ui.settings_modal_open = true;
-    app.settings.active_section = section;
-    app.settings.sync_from_store(&app.store);
-    fetch_settings_section(app, section);
-}
-
-pub(super) fn sync_instruction_draft(app: &mut DesktopApp) {
-    let inst_key = app.settings.instructions_target.as_deref().map(workspace_key);
-    if let Some(doc) = app.store.backend.instructions.get(&inst_key) {
-        let target_key = inst_key.unwrap_or_else(|| "global".to_owned());
-        app.settings.ensure_instruction_draft(&target_key, &doc.content);
-        app.settings.instructions_loading = false;
-    }
-}
-
-pub(super) fn fetch_settings_section(app: &mut DesktopApp, section: SettingsSection) {
-    if section == SettingsSection::Instructions {
-        sync_instruction_draft(app);
-    }
-    let Some(bridge) = app.bridge.as_ref() else {
-        return;
-    };
-    match section {
-        SettingsSection::Subagents => {
-            app.store.sync_subagent_settings(bridge, None);
-        }
-        SettingsSection::Models => bridge.read_models(),
-        SettingsSection::Mcp => {
-            let ws = app.store.active_workspace().map(str::to_owned);
-            bridge.mcp_list(ws);
-        }
-        SettingsSection::Skills => {
-            if let Some(ws) = settings_workspace(app) {
-                app.settings.skill_loading = true;
-                app.settings.skill_error = None;
-                bridge.list_skills(ws, false);
-            }
-        }
-        SettingsSection::Instructions => {
-            let target = app.settings.instructions_target.clone();
-            let inst_key = target.as_deref().map(workspace_key);
-            if !app.store.backend.instructions.contains_key(&inst_key) {
-                app.settings.instructions_loading = true;
-            }
-            bridge.read_instructions(target);
-        }
-        SettingsSection::Appearance | SettingsSection::WebSearch => {}
-    }
 }

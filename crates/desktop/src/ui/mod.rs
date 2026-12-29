@@ -19,7 +19,6 @@ pub mod sidebar;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use protocol::{ModelSelection, RedactedModelCatalog};
 use rune::{Cx, El, Pixels, Tx, col, el, row};
 use rune_kit::{Kit, math};
 
@@ -51,17 +50,25 @@ pub const DEFAULT_WIN_HEIGHT: f32 = 820.0;
 pub const MIN_WIN_WIDTH: f32 = 820.0;
 pub const MIN_WIN_HEIGHT: f32 = 540.0;
 
-pub struct DeleteDialogState {
-    pub session_id: String,
-    pub title: String,
-    pub pending: bool,
-    pub error: Option<String>,
+enum RemovalTarget {
+    Session { session_id: String, title: String },
+    Workspace(protocol::Workspace),
 }
 
-pub struct RemoveWorkspaceDialogState {
-    pub workspace: protocol::Workspace,
-    pub pending: bool,
-    pub error: Option<String>,
+impl RemovalTarget {
+    fn action(&self) -> crate::state::PendingAction {
+        match self {
+            Self::Session { session_id, .. } => {
+                crate::state::PendingAction::DeleteSession(session_id.clone())
+            }
+            Self::Workspace(ws) => crate::state::PendingAction::RemoveWorkspace(ws.root.clone()),
+        }
+    }
+}
+
+struct RemovalDialog {
+    target: RemovalTarget,
+    submitted: bool,
 }
 
 pub struct ImageLightboxState {
@@ -100,15 +107,6 @@ pub fn set_window_minimized_probe(probe: impl Fn() -> bool + Send + Sync + 'stat
     let _ = WINDOW_MINIMIZED_PROBE.set(Arc::new(probe));
 }
 
-pub fn image_content_hash(data_url: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (data_url.len() as u64);
-    for &b in data_url.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
-}
-
 #[expect(
     clippy::struct_excessive_bools,
     reason = "flat independent UI/persisted flags; nesting adds indirection"
@@ -130,8 +128,7 @@ pub struct DesktopApp {
     pub right_rail: RightRailUi,
     pub file_panel: file_panel::FilePanelUi,
     pub settings: SettingsUi,
-    pub delete_dialog: Option<DeleteDialogState>,
-    pub remove_workspace_dialog: Option<RemoveWorkspaceDialogState>,
+    removal_dialog: Option<RemovalDialog>,
     pub image_lightbox: Option<ImageLightboxState>,
     pub dialog_enter: motion::EnterAnim,
     pub toast_enter: motion::EnterAnim,
@@ -219,8 +216,7 @@ impl DesktopApp {
             right_rail: RightRailUi::default(),
             file_panel: file_panel::FilePanelUi::default(),
             settings: SettingsUi::default(),
-            delete_dialog: None,
-            remove_workspace_dialog: None,
+            removal_dialog: None,
             image_lightbox: None,
             dialog_enter: motion::EnterAnim::settled(motion::DUR_SPRING),
             toast_enter: motion::EnterAnim::settled(motion::DUR_FADE),
@@ -290,14 +286,6 @@ impl DesktopApp {
         self.cached_theme().tokens.clone()
     }
 
-    pub fn model_catalog(&self) -> Option<&RedactedModelCatalog> {
-        self.store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog)
-    }
-
-    pub fn current_selection(&self) -> Option<ModelSelection> {
-        self.store.model_selection()
-    }
-
     pub fn close_lightbox(&mut self) {
         self.image_lightbox = None;
         self.images.clear_lightbox();
@@ -365,11 +353,10 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         && let Some(req) = session.runtime.pending_question.as_ref()
     {
         let sid = session.summary.thread_id.as_str();
-        let origin = crate::state::origin_control(Some(sid), &req.item_id);
-        let submitting = app.store.is_pending(&crate::state::PendingAction::AnswerQuestion {
+        let action = crate::state::PendingAction::AnswerQuestion {
             session_id: sid.to_owned(),
             item_id: req.item_id.clone(),
-        });
+        };
         let stopping = app.store.is_aborting_session(Some(sid));
         let step_p = if app.conversation.question_step_enter.is_active() {
             app.conversation.question_step_enter.progress()
@@ -380,9 +367,9 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             req,
             app.store.ui.question_drafts.get(sid),
             &app.conversation.question_custom_edit,
-            submitting,
+            app.store.is_pending(&action),
             stopping,
-            app.store.pending.action_errors.get(&origin).map(String::as_str),
+            app.store.pending.action_errors.get(&action).map(String::as_str),
             step_p,
             app.conversation.question_step_dir,
             tokens,
@@ -588,12 +575,10 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
 
     if app.model_picker.is_visible() {
         let sky = app.store.backend.prefs.model_picker_style.resolve_sky(app.is_dark());
-        let catalog = app.model_catalog();
-        let sel = app.current_selection();
         let (opacity, dy, scale) = app.model_picker.popover_motion();
         let popover = model_picker_popover(
-            catalog,
-            sel.as_ref(),
+            app.store.model_catalog(),
+            app.store.model_selection(),
             sky,
             tokens,
             &app.model_picker,
@@ -668,10 +653,7 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     }
 
     // Rune suppresses backdrop blur when Windows transparency effects are off.
-    let workspace_layer = if app.store.ui.settings_modal_open
-        || app.delete_dialog.is_some()
-        || app.remove_workspace_dialog.is_some()
-    {
+    let workspace_layer = if app.store.ui.settings_modal_open || app.removal_dialog.is_some() {
         root.blur(8.0)
     } else {
         root
@@ -693,39 +675,30 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         root = root.child(image_lightbox_view(lb, app.dialog_enter.progress(), win_size, tokens));
     }
 
-    if let Some(dlg) = app.delete_dialog.as_ref() {
-        let msg = format!("删除“{}”？已保存的任务记录将一并删除。", dlg.title);
+    if let Some(dlg) = app.removal_dialog.as_ref() {
+        let (title, message, confirm) = match &dlg.target {
+            RemovalTarget::Session { title, .. } => {
+                ("删除任务", format!("删除“{title}”？已保存的任务记录将一并删除。"), "删除")
+            }
+            RemovalTarget::Workspace(ws) => (
+                "移除项目",
+                format!("从列表中移除项目“{}”？磁盘文件不会被删除。", crate::state::copy::workspace_name(ws)),
+                "移除",
+            ),
+        };
+        let action = dlg.target.action();
+        let error = app.store.pending.action_errors.get(&action).filter(|_| dlg.submitted);
         root = root.child(confirm_dialog_view(
-            "删除任务",
-            &msg,
-            "删除",
-            true,
-            dlg.pending,
-            dlg.error.as_deref(),
+            title,
+            &message,
+            confirm,
+            dlg.submitted && app.store.is_pending(&action),
+            error.map(String::as_str),
             app.dialog_enter.progress(),
             win_size,
             tokens,
-            |s: &mut DesktopApp| s.delete_dialog = None,
-            dispatch::submit_delete_session,
-        ));
-    }
-    if let Some(dlg) = app.remove_workspace_dialog.as_ref() {
-        let msg = format!(
-            "从列表中移除项目“{}”？磁盘文件不会被删除。",
-            crate::state::copy::workspace_name(&dlg.workspace)
-        );
-        root = root.child(confirm_dialog_view(
-            "移除项目",
-            &msg,
-            "移除",
-            true,
-            dlg.pending,
-            dlg.error.as_deref(),
-            app.dialog_enter.progress(),
-            win_size,
-            tokens,
-            |s: &mut DesktopApp| s.remove_workspace_dialog = None,
-            dispatch::submit_remove_workspace,
+            |s: &mut DesktopApp| s.removal_dialog = None,
+            dispatch::submit_removal,
         ));
     }
 

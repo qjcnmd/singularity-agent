@@ -34,6 +34,25 @@ pub enum ImageDecodeKey {
     SessionLightbox { session_id: String, image_id: String },
 }
 
+impl ImageDecodeKey {
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::SessionInline { session_id, .. } | Self::SessionLightbox { session_id, .. } => {
+                Some(session_id)
+            }
+            Self::DraftThumb(_) | Self::DraftLightbox(_) => None,
+        }
+    }
+
+    fn max_side(&self) -> u32 {
+        match self {
+            Self::DraftThumb(_) => 256,
+            Self::SessionInline { .. } => 512,
+            Self::DraftLightbox(_) | Self::SessionLightbox { .. } => 1600,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum BridgeEvent {
     Stream(StreamEnvelope),
@@ -198,6 +217,7 @@ pub enum BridgeEvent {
     TextFileRead {
         cwd: String,
         path: String,
+        seq: u64,
         result: Result<TextDocument, RpcError>,
     },
     DirectoryPicked(Option<String>),
@@ -369,8 +389,14 @@ impl Bridge {
     }
 
     pub fn read_subagent(&self, session_id: String, agent_id: String, seq: u64) {
-        self.stop_subagent_reader();
         let Some(runtime) = &self.runtime else { return };
+        let mut active_reader = self.subagent_reader.lock().expect("subagent reader poisoned");
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(previous) = active_reader.take() {
+            previous.abort();
+        }
         let server = Arc::clone(&self.server);
         let queue = self.queue.clone();
         let reader = runtime.spawn(async move {
@@ -379,11 +405,16 @@ impl Bridge {
                 Err(error) => (Err(error), None),
             };
             // A background command can keep the child alive before its next turn starts.
-            let current = result.as_ref().ok().and_then(|h| h.turns.last()).map(|turn| turn.turn_id.clone());
+            let same_turn = result
+                .as_ref()
+                .ok()
+                .and_then(|history| history.turns.last())
+                .zip(events.as_ref())
+                .is_some_and(|(turn, (id, _))| &turn.turn_id == id);
             queue.push_event(BridgeEvent::SubagentRead { seq, result });
-            if let Some((turn_id, mut events)) = events {
+            if let Some((_, mut events)) = events {
                 while let Ok(event) = events.recv().await {
-                    if current.as_ref() != Some(&turn_id) {
+                    if !same_turn {
                         break;
                     }
                     queue.push_event(BridgeEvent::SubagentUpdate { seq, event: Some(event) });
@@ -392,7 +423,7 @@ impl Bridge {
                 queue.push_event(BridgeEvent::SubagentUpdate { seq, event: None });
             }
         });
-        *self.subagent_reader.lock().expect("subagent reader poisoned") = Some(reader.abort_handle());
+        *active_reader = Some(reader.abort_handle());
     }
 
     fn spawn_rpc<F, Fut>(&self, map_event: F)
@@ -517,112 +548,69 @@ impl Bridge {
         mcp_remove(workspace_root: Option<String>, server_id: String) -> McpRemoved { workspace_root, server_id } => |s| s.mcp_remove(workspace_root.clone(), &server_id);
         mcp_reconnect(workspace_root: Option<String>, server_id: String) -> McpReconnected { workspace_root, server_id } => |s| s.mcp_reconnect(workspace_root.clone(), &server_id);
         list_skills(workspace_root: String, refresh: bool) -> SkillsListed { workspace_root } => |s| s.list_skills(workspace_root.clone(), refresh);
-        read_text_file(cwd: String, path: String) -> TextFileRead { cwd, path } => |s| s.read_text_file(cwd.clone(), path.clone());
+        read_text_file(cwd: String, path: String, seq: u64) -> TextFileRead { cwd, path, seq } => |s| s.read_text_file(cwd.clone(), path.clone());
     }
 
     pub fn pick_directory(&self) {
-        let queue = self.queue.clone();
-        self.spawn_blocking(move || {
-            let picked = pick_directory_blocking();
-            queue.push_event(BridgeEvent::DirectoryPicked(picked));
-        });
+        self.spawn_blocking(|| BridgeEvent::DirectoryPicked(pick_directory_blocking()));
     }
 
     pub fn pick_files(&self, draft_key: Arc<str>) {
-        let queue = self.queue.clone();
-        self.spawn_blocking(move || {
-            let paths = pick_files_blocking();
-            queue.push_event(BridgeEvent::FilesPicked { draft_key, paths });
-        });
+        self.spawn_blocking(move || BridgeEvent::FilesPicked { draft_key, paths: pick_files_blocking() });
     }
 
     pub fn read_attachment_image_async(&self, draft_key: &Arc<str>, path: PathBuf) {
         let draft_key = Arc::clone(draft_key);
-        let queue = self.queue.clone();
         self.spawn_blocking(move || {
             let result = read_attachment_image(&path);
-            queue.push_event(BridgeEvent::AttachmentRead { draft_key, path, result });
+            BridgeEvent::AttachmentRead { draft_key, path, result }
         });
     }
 
     pub fn open_local_path_async(&self, cwd: String, path: String) {
-        let queue = self.queue.clone();
         self.spawn_blocking(move || {
             let result = open_local_path(&cwd, &path);
-            queue.push_event(BridgeEvent::LocalPathOpened { path, result });
+            BridgeEvent::LocalPathOpened { path, result }
         });
     }
 
     pub fn reveal_local_path_async(&self, cwd: String, path: String) {
-        let queue = self.queue.clone();
         self.spawn_blocking(move || {
             let result = reveal_local_path(&cwd, &path);
-            queue.push_event(BridgeEvent::LocalPathRevealed { path, result });
+            BridgeEvent::LocalPathRevealed { path, result }
         });
     }
 
-    pub fn decode_data_url_image_async(&self, key: ImageDecodeKey, data_url: String, max_side: u32) {
-        if self.shutting_down.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(runtime) = &self.runtime else {
-            return;
-        };
-        let queue = self.queue.clone();
+    pub(crate) fn decode_image_async(&self, key: ImageDecodeKey, upload: Option<Arc<ImageUpload>>) {
         let permits = Arc::clone(&self.decode_permits);
-        runtime.spawn(async move {
-            let Ok(_permit) = permits.acquire_owned().await else {
-                return;
-            };
-            let result = match decode_data_url_bytes(&data_url) {
-                Ok(bytes) => {
-                    drop(data_url);
-                    rune::decode_rgba_scaled(bytes, max_side, rune::ImageLimits::new())
-                        .await
-                        .map_err(|e| e.to_string())
-                }
-                Err(e) => Err(e),
-            };
-            queue.push_event(BridgeEvent::ImageDecoded { key, result });
-        });
-    }
-
-    pub fn decode_session_image_async(
-        &self,
-        key: ImageDecodeKey,
-        session_id: String,
-        image_id: String,
-        max_side: u32,
-    ) {
-        if self.shutting_down.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(runtime) = &self.runtime else {
-            return;
-        };
-        let server = Arc::clone(&self.server);
-        let queue = self.queue.clone();
-        let permits = Arc::clone(&self.decode_permits);
-        runtime.spawn(async move {
-            let Ok(_permit) = permits.acquire_owned().await else {
-                return;
-            };
-            let result = match server.image_bytes(&session_id, &image_id).await {
-                Ok(bytes) => rune::decode_rgba_scaled(bytes, max_side, rune::ImageLimits::new())
+        self.spawn_rpc(move |server| async move {
+            let result = async {
+                let _permit = permits.acquire_owned().await.map_err(|err| err.to_string())?;
+                let bytes = match &key {
+                    ImageDecodeKey::DraftThumb(_) | ImageDecodeKey::DraftLightbox(_) => {
+                        let image = upload.ok_or("missing draft image")?;
+                        decode_data_url_bytes(&image.data_url)?
+                    }
+                    ImageDecodeKey::SessionInline { session_id, image_id }
+                    | ImageDecodeKey::SessionLightbox { session_id, image_id } => {
+                        server.image_bytes(session_id, image_id).await.map_err(|err| err.message)?
+                    }
+                };
+                rune::decode_rgba_scaled(bytes, key.max_side(), rune::ImageLimits::new())
                     .await
-                    .map_err(|e| e.to_string()),
-                Err(e) => Err(e.message),
-            };
-            queue.push_event(BridgeEvent::ImageDecoded { key, result });
+                    .map_err(|err| err.to_string())
+            }
+            .await;
+            BridgeEvent::ImageDecoded { key, result }
         });
     }
 
-    fn spawn_blocking(&self, job: impl FnOnce() + Send + 'static) {
-        if self.shutting_down.load(Ordering::Acquire) {
-            return;
-        }
-        if let Some(runtime) = &self.runtime {
-            runtime.spawn_blocking(job);
+    fn spawn_blocking(&self, job: impl FnOnce() -> BridgeEvent + Send + 'static) {
+        if let Some(runtime) = &self.runtime
+            && !self.shutting_down.load(Ordering::Acquire)
+        {
+            let queue = self.queue.clone();
+            runtime.spawn_blocking(move || queue.push_event(job()));
         }
     }
 

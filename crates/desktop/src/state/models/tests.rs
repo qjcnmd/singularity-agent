@@ -16,7 +16,8 @@ fn capacity_parsing_and_formatting_match_ts() {
 
 #[test]
 fn reasoning_sort_and_options() {
-    let sorted = sort_reasoning_variants(Some(&["max".into(), "custom".into(), "off".into(), "low".into()]));
+    let variants = ["max".into(), "custom".into(), "off".into(), "low".into()];
+    let sorted = sort_reasoning_variants(&variants);
     assert_eq!(sorted, vec!["off", "low", "max", "custom"]);
     let toggle = reasoning_options_for(Some(&["off".into(), "on".into()]), ProviderApiProtocol::Messages);
     assert_eq!(toggle, vec!["off", "on"]);

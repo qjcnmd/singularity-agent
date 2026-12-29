@@ -63,22 +63,7 @@ function Get-WorktreeHash([string]$RootPath) {
     return ([System.BitConverter]::ToString($hashBytes).Replace('-', '').ToLowerInvariant()).Substring(0, 8)
 }
 
-function Test-PathsEqual([string]$Left, [string]$Right) {
-    if ([string]::IsNullOrWhiteSpace($Left) -or [string]::IsNullOrWhiteSpace($Right)) { return $false }
-    return [string]::Equals((Get-NormalizedPath $Left), (Get-NormalizedPath $Right), [System.StringComparison]::OrdinalIgnoreCase)
-}
-
-function Test-IsReparsePoint([string]$Path) {
-    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return $false }
-    return (([System.IO.File]::GetAttributes($Path) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
-}
-
-function Get-Prop([object]$Obj, [string]$Name) {
-    if ($null -eq $Obj) { return $null }
-    $prop = $Obj.PSObject.Properties[$Name]
-    if ($null -eq $prop) { return $null }
-    return $prop.Value
-}
+. (Join-Path $PSScriptRoot 'desktop-common.ps1')
 
 $normalizedRepoRoot = Get-NormalizedPath $repoRoot
 $worktreeHash = Get-WorktreeHash $normalizedRepoRoot
@@ -214,51 +199,12 @@ function Remove-QaDirWithRetry([string]$DirPath) {
 }
 
 function Get-WorktreeGitHead {
-    Push-Location $normalizedRepoRoot
+    Push-Location -LiteralPath $normalizedRepoRoot
     try {
         $head = (& git rev-parse HEAD 2>$null)
         if ($LASTEXITCODE -eq 0 -and $head) { return ([string]$head).Trim() }
         $global:LASTEXITCODE = 0
         return ''
-    } finally {
-        Pop-Location
-    }
-}
-
-function Build-WorktreeDesktopBinary {
-    Push-Location $normalizedRepoRoot
-    try {
-        $cargoArgs = [System.Collections.Generic.List[string]]::new()
-        foreach ($arg in @('build', '-p', 'desktop', '--bin', 'singularity-desktop', '--locked', '--message-format=json-render-diagnostics')) {
-            $cargoArgs.Add($arg)
-        }
-        if ($BuildProfile -ne 'debug') {
-            $cargoArgs.Add('--profile'); $cargoArgs.Add($BuildProfile)
-        }
-        if ($Tooling) {
-            $cargoArgs.Add('--features'); $cargoArgs.Add('tooling')
-        }
-
-        $stdoutLines = @(& cargo @cargoArgs)
-        if ($LASTEXITCODE -ne 0) {
-            throw "Cargo build failed ($LASTEXITCODE): cargo $($cargoArgs -join ' ')"
-        }
-
-        $exePath = ''
-        foreach ($line in $stdoutLines) {
-            if (-not $line -or -not $line.TrimStart().StartsWith('{')) { continue }
-            $msg = try { $line | ConvertFrom-Json } catch { continue }
-            if ((Get-Prop $msg 'reason') -cne 'compiler-artifact') { continue }
-            $target = Get-Prop $msg 'target'
-            $exe = [string](Get-Prop $msg 'executable')
-            if ($target -and ([string](Get-Prop $target 'name') -ceq 'singularity-desktop') -and $exe) {
-                $exePath = Get-NormalizedPath $exe
-            }
-        }
-        if (-not $exePath -or -not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
-            throw 'Cargo build succeeded but did not report an existing singularity-desktop executable.'
-        }
-        return $exePath
     } finally {
         Pop-Location
     }
@@ -293,7 +239,7 @@ function Invoke-Prepare {
         }
     }
 
-    $exePath = Build-WorktreeDesktopBinary
+    $exePath = Build-DesktopArtifact $normalizedRepoRoot $BuildProfile -Tooling:$Tooling
     $gitHead = Get-WorktreeGitHead
 
     if ($null -ne $prevState) {
@@ -320,7 +266,7 @@ export function clampPercent(value) {
 '@
         Write-Utf8File (Join-Path $qaWs 'math.js') ($sample + "`n")
 
-        Push-Location $qaWs
+        Push-Location -LiteralPath $qaWs
         try {
             & git init -q
             if ($LASTEXITCODE -ne 0) { throw 'git init failed' }
@@ -380,10 +326,10 @@ function Invoke-Launch {
         throw "Prepared desktop binary is missing: $exePath; re-run '-Action prepare'."
     }
 
-    $env:SINGULARITY_HOME = [string]$state.qaHome
+    $start = New-DesktopStartInfo $exePath $state.qaHome
     # An inherited warn-only filter would hide the INFO readiness marker.
     $filter = if ($env:SINGULARITY_LOG) { $env:SINGULARITY_LOG } else { $env:RUST_LOG }
-    if ($filter) { $env:SINGULARITY_LOG = "$filter,desktop::ui::events=info" }
+    if ($filter) { $start.Environment['SINGULARITY_LOG'] = "$filter,desktop::ui::events=info" }
 
     # Keep earlier launches for diagnosis, but only accept a marker from this launch.
     $logPath = Join-Path $state.qaHome 'logs\singularity.log'
@@ -392,55 +338,39 @@ function Invoke-Launch {
     }
 
     $inspectPipe = [string](Get-Prop $state 'inspectPipe')
-    $startArgs = @()
     if ($inspectPipe) {
-        $startArgs = @('--inspect-socket', $inspectPipe)
+        $start.ArgumentList.Add('--inspect-socket')
+        $start.ArgumentList.Add($inspectPipe)
     }
-    $proc = if ($startArgs.Count -gt 0) {
-        Start-Process -FilePath $exePath -ArgumentList $startArgs -PassThru
-    } else {
-        Start-Process -FilePath $exePath -PassThru
-    }
-    $state.pid = $proc.Id
-    $state.processStartTicks = $proc.StartTime.ToUniversalTime().Ticks
-    Write-Utf8File $normalizedStateFile ($state | ConvertTo-Json -Depth 4)
+    $proc = [System.Diagnostics.Process]::Start($start)
+    try {
+        $state.pid = $proc.Id
+        $state.processStartTicks = $proc.StartTime.ToUniversalTime().Ticks
+        Write-Utf8File $normalizedStateFile ($state | ConvertTo-Json -Depth 4)
 
-    $deadline = (Get-Date).AddSeconds(20)
-    $ready = $false
-    $failReason = "Timed out waiting for [desktop-ready] in $logPath."
-    while ((Get-Date) -lt $deadline) {
-        if ($proc.HasExited) {
-            $failReason = "singularity-desktop.exe exited early with code $($proc.ExitCode)."
-            break
+        if (-not (Wait-DesktopReady $proc $logPath 20)) {
+            if ($proc.HasExited) {
+                throw "singularity-desktop.exe exited early with code $($proc.ExitCode)."
+            }
+            throw "Timed out waiting for [desktop-ready] in $logPath."
         }
-        if ((Test-Path -LiteralPath $logPath -PathType Leaf) -and (Select-String -LiteralPath $logPath -SimpleMatch '[desktop-ready]' -Quiet)) {
-            $ready = $true
-            break
-        }
-        Start-Sleep -Milliseconds 150
-    }
-    if (-not $ready) {
+        $pipeNote = if ($inspectPipe) { " inspectPipe=$inspectPipe" } else { '' }
+        Write-Host "QA_READY sessionName=$sessionName pid=$($state.pid) qaRoot=$($state.qaRoot) gitHead=$(Get-Prop $state 'gitHead')$pipeNote"
+        if ($BatchFile) { Invoke-Inspect }
+        $proc.WaitForExit()
+        $exitCode = $proc.ExitCode
+    } catch {
         if (-not $proc.HasExited) {
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            Wait-Process -Id $proc.Id -Timeout 5 -ErrorAction SilentlyContinue
+            $proc.Kill()
+            [void]$proc.WaitForExit(5000)
         }
-        throw $failReason
+        throw
+    } finally {
+        $proc.Dispose()
     }
-    $pipeNote = if ($inspectPipe) { " inspectPipe=$inspectPipe" } else { '' }
-    Write-Host "QA_READY sessionName=$sessionName pid=$($proc.Id) qaRoot=$($state.qaRoot) gitHead=$(Get-Prop $state 'gitHead')$pipeNote"
-    if ($BatchFile) {
-        try {
-            Invoke-Inspect
-        } catch {
-            Stop-OwnedQaDesktopProcess $state 'failed launch batch'
-            throw
-        }
-    }
-    $proc.WaitForExit()
-    $exitCode = $proc.ExitCode
-    Write-Host "QA_EXITED sessionName=$sessionName pid=$($proc.Id) exitCode=$exitCode"
+    Write-Host "QA_EXITED sessionName=$sessionName pid=$($state.pid) exitCode=$exitCode"
     if ($exitCode -ne 0) {
-        throw "QA desktop process $($proc.Id) exited with non-zero code $exitCode."
+        throw "QA desktop process $($state.pid) exited with non-zero code $exitCode."
     }
 }
 
@@ -563,14 +493,7 @@ function Invoke-Cleanup {
 
 switch ($Action) {
     'prepare' { Invoke-Prepare }
-    'launch' {
-        $previousHome = $env:SINGULARITY_HOME
-        $previousLog = $env:SINGULARITY_LOG
-        try { Invoke-Launch } finally {
-            $env:SINGULARITY_HOME = $previousHome
-            $env:SINGULARITY_LOG = $previousLog
-        }
-    }
+    'launch'  { Invoke-Launch }
     'status'  { Invoke-Status }
     'inspect' { Invoke-Inspect }
     'cleanup' { Invoke-Cleanup }

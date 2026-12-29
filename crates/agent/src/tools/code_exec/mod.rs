@@ -2,11 +2,9 @@ mod gate;
 mod truncate;
 
 use std::fmt::Write as _;
-use std::future::Future;
-use std::pin::Pin;
+use std::future::{Future, poll_fn};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use protocol::BuiltinToolName;
@@ -16,8 +14,7 @@ use rquickjs::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{Notify, mpsc};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::{mpsc, watch};
 
 use self::gate::InnerConcurrencyGate;
 use self::truncate::{JsReturn, bound_code_exec_output};
@@ -177,26 +174,6 @@ impl Drop for CpuSliceGuard<'_> {
     }
 }
 
-struct BudgetedFuture<'a, F> {
-    inner: Pin<Box<F>>,
-    budget: &'a JsCpuBudget,
-    cancel: CancellationToken,
-}
-
-impl<F: Future> Future for BudgetedFuture<'_, F> {
-    type Output = F::Output;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let _slice = self.budget.enter();
-        let poll = self.inner.as_mut().poll(cx);
-        drop(_slice);
-        if self.budget.is_exceeded() {
-            self.cancel.cancel();
-        }
-        poll
-    }
-}
-
 #[derive(Default)]
 struct ConsoleBuffer {
     text: String,
@@ -228,16 +205,11 @@ impl ConsoleBuffer {
     }
 }
 
-struct InnerTaskGuard {
-    state: Arc<BridgeState>,
-}
-
-impl Drop for InnerTaskGuard {
-    fn drop(&mut self) {
-        if self.state.active_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.state.tasks_drained.notify_waiters();
-        }
-    }
+#[derive(Default)]
+struct BridgeOutput {
+    console: ConsoleBuffer,
+    images: Vec<InputImage>,
+    invalidate_prefix: bool,
 }
 
 struct BridgeState {
@@ -245,49 +217,27 @@ struct BridgeState {
     context: ToolContext,
     gate: Arc<InnerConcurrencyGate>,
     call_count: AtomicUsize,
-    active_tasks: AtomicUsize,
-    tasks_drained: Notify,
-    console: Mutex<ConsoleBuffer>,
-    images: Mutex<Vec<InputImage>>,
-    invalidate_prefix: AtomicBool,
+    inner_tasks: watch::Sender<()>,
+    output: Mutex<BridgeOutput>,
     progress: mpsc::Sender<String>,
 }
 
 impl BridgeState {
-    fn begin_inner_task(self: &Arc<Self>) -> InnerTaskGuard {
-        self.active_tasks.fetch_add(1, Ordering::AcqRel);
-        InnerTaskGuard { state: Arc::clone(self) }
-    }
-
-    async fn wait_for_inner_tasks(&self) {
-        loop {
-            let notified = self.tasks_drained.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.active_tasks.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            notified.await;
-        }
-    }
-
     fn emit_progress(&self, line: String) {
         let _ = self.progress.try_send(line);
     }
 
     fn record_log(&self, level: &str, message: &str) {
-        if self.console.lock().expect("console mutex poisoned").push(level, message) {
+        if self.output.lock().expect("bridge output lock").console.push(level, message) {
             let summary = truncate_preview(message, 120);
             self.emit_progress(format!("[log] {summary}"));
         }
     }
 
-    fn take_console(&self) -> String {
-        std::mem::take(&mut self.console.lock().expect("console mutex poisoned").text)
-    }
-
-    fn take_images(&self) -> Vec<InputImage> {
-        std::mem::take(&mut *self.images.lock().expect("images mutex poisoned"))
+    async fn finish(&self) -> BridgeOutput {
+        // Once QuickJS exits, only spawned tools can still hold receivers.
+        self.inner_tasks.closed().await;
+        std::mem::take(&mut *self.output.lock().expect("bridge output lock"))
     }
 }
 
@@ -329,7 +279,7 @@ async fn invoke_inner_tool(state: Arc<BridgeState>, name: String, args_json: Str
     let worker = match state.registry.preflight(&name, &args_value) {
         Ok(DispatchedTool::Worker(worker)) => worker,
         Ok(DispatchedTool::Control(_) | DispatchedTool::Collaboration(..)) => {
-            return encode_tool_reply(false, &format!("tool '{name}' cannot be called inside code_exec"));
+            unreachable!("script snapshots only enable worker tools")
         }
         Err(error) => return encode_tool_reply(false, error.content()),
     };
@@ -342,20 +292,14 @@ async fn invoke_inner_tool(state: Arc<BridgeState>, name: String, args_json: Str
     let mut execution = Box::pin(worker.execute(state.context.clone(), |_| async {})).await;
     let elapsed_ms = app_core::duration_millis(started.elapsed());
     let is_error = execution.is_error();
-    if execution.should_invalidate_prefix() {
-        state.invalidate_prefix.store(true, Ordering::Release);
-    }
     let status = if is_error { "err" } else { "done" };
     state.emit_progress(format!("[{status} #{call_index}] {name} ({elapsed_ms}ms)"));
-    let extra_images = execution.take_images();
-    if !extra_images.is_empty() {
-        let mut stored = state.images.lock().expect("images mutex poisoned");
-        for image in extra_images {
-            if stored.len() >= MAX_COLLECTED_IMAGES {
-                break;
-            }
-            stored.push(image);
-        }
+    let images = execution.take_images();
+    if !images.is_empty() || execution.should_invalidate_prefix() {
+        let mut output = state.output.lock().expect("bridge output lock");
+        output.invalidate_prefix |= execution.should_invalidate_prefix();
+        let available = MAX_COLLECTED_IMAGES - output.images.len();
+        output.images.extend(images.into_iter().take(available));
     }
     encode_tool_reply(!is_error, execution.content())
 }
@@ -467,9 +411,7 @@ fn format_caught_error<'js>(ctx: &Ctx<'js>, err: CaughtError<'js>) -> String {
 }
 
 async fn run_js_sandbox(
-    code: String,
-    inputs_json: Option<String>,
-    tool_names: Vec<&'static str>,
+    args: ValidatedCodeExecArgs,
     state: Arc<BridgeState>,
     interrupted: Arc<AtomicBool>,
     cpu_budget: Arc<JsCpuBudget>,
@@ -502,11 +444,13 @@ async fn run_js_sandbox(
         .await
         .map_err(|err| format!("Failed to initialize QuickJS context: {err}"))?;
 
-    let bootstrap = build_bootstrap_script(&tool_names);
+    let ValidatedCodeExecArgs { code, inputs_json, .. } = args;
+    let bootstrap = build_bootstrap_script(&state.registry.enabled_tool_names());
     let wrapped = format!("(async () => {{{code}\n}})()");
     let cancel = state.context.signal.clone();
+    let js_cancel = cancel.clone();
 
-    let eval_fut = context.async_with(async |ctx| -> Result<Option<JsReturn>, String> {
+    let eval_fut = context.async_with(async move |ctx| -> Result<Option<JsReturn>, String> {
         let log_state = Arc::clone(&state);
         let log_fn = Function::new(ctx.clone(), move |level: String, message: String| {
             log_state.record_log(&level, &message);
@@ -515,16 +459,15 @@ async fn run_js_sandbox(
         .map_err(|err| format_caught_error(&ctx, err))?;
 
         let invoke_state = Arc::clone(&state);
-        let invoke_handle = tokio_handle.clone();
         let invoke_fn = Function::new(
             ctx.clone(),
             Async(move |name: String, args_json: String| {
                 let bridge = Arc::clone(&invoke_state);
-                let handle = invoke_handle.clone();
+                let handle = tokio_handle.clone();
                 async move {
-                    let guard = bridge.begin_inner_task();
+                    let running = bridge.inner_tasks.subscribe();
                     let task = handle.spawn(async move {
-                        let _guard = guard;
+                        let _running = running;
                         invoke_inner_tool(bridge, name, args_json).await
                     });
                     match task.await {
@@ -547,14 +490,14 @@ async fn run_js_sandbox(
             .call((log_fn, invoke_fn, parsed))
             .catch(&ctx)
             .map_err(|err| format_caught_error(&ctx, err))?;
-        if cancel.is_cancelled() {
+        if js_cancel.is_cancelled() {
             return Err(ABORTED_MESSAGE.to_string());
         }
         let promise: Promise<'_> =
             ctx.eval(wrapped).catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?;
         let value: Value<'_> = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(ABORTED_MESSAGE.to_string()),
+            () = js_cancel.cancelled() => return Err(ABORTED_MESSAGE.to_string()),
             settled = promise.into_future() => settled.catch(&ctx).map_err(|err| format_caught_error(&ctx, err))?,
         };
         let structured = value.is_object() || value.is_array();
@@ -564,11 +507,18 @@ async fn run_js_sandbox(
         }
         Ok(returned.map(if structured { JsReturn::Json } else { JsReturn::Text }))
     });
-    let eval_result = BudgetedFuture {
-        inner: Box::pin(eval_fut),
-        budget: cpu_budget.as_ref(),
-        cancel: state.context.signal.clone(),
-    }
+    let mut eval_fut = std::pin::pin!(eval_fut);
+    let eval_result = poll_fn(|cx| {
+        // Time spent awaiting a host tool is outside the JS CPU budget.
+        let poll = {
+            let _slice = cpu_budget.enter();
+            eval_fut.as_mut().poll(cx)
+        };
+        if cpu_budget.is_exceeded() {
+            cancel.cancel();
+        }
+        poll
+    })
     .await;
 
     match eval_result {
@@ -578,9 +528,7 @@ async fn run_js_sandbox(
 }
 
 fn spawn_js_sandbox(
-    code: String,
-    inputs_json: Option<String>,
-    tool_names: Vec<&'static str>,
+    args: ValidatedCodeExecArgs,
     state: Arc<BridgeState>,
     interrupted: Arc<AtomicBool>,
     cpu_budget: Arc<JsCpuBudget>,
@@ -591,15 +539,7 @@ fn spawn_js_sandbox(
             .enable_all()
             .build()
             .map_err(|err| format!("Failed to start QuickJS worker runtime: {err}"))?;
-        local_rt.block_on(run_js_sandbox(
-            code,
-            inputs_json,
-            tool_names,
-            state,
-            interrupted,
-            cpu_budget,
-            tokio_handle,
-        ))
+        local_rt.block_on(run_js_sandbox(args, state, interrupted, cpu_budget, tokio_handle))
     })
 }
 
@@ -624,6 +564,7 @@ async fn execute_with_cpu_budget<F: Future<Output = ()> + Send>(
     }
     let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
     let inner_signal = context.signal.child_token();
+    let _cancel_on_drop = inner_signal.drop_guard_ref();
     let interrupted = Arc::new(AtomicBool::new(false));
     let timed_out = Arc::new(AtomicBool::new(false));
     let cpu_budget = Arc::new(JsCpuBudget::new(js_cpu_budget_ms));
@@ -646,7 +587,6 @@ async fn execute_with_cpu_budget<F: Future<Output = ()> + Send>(
         })
     };
 
-    let tool_names = registry.enabled_tool_names();
     let output_directory = context.output_directory.clone();
     let outer_signal = context.signal.clone();
     let mut inner_context = context;
@@ -659,22 +599,12 @@ async fn execute_with_cpu_budget<F: Future<Output = ()> + Send>(
         context: inner_context,
         gate: Arc::new(InnerConcurrencyGate::default()),
         call_count: AtomicUsize::new(0),
-        active_tasks: AtomicUsize::new(0),
-        tasks_drained: Notify::new(),
-        console: Mutex::new(ConsoleBuffer::default()),
-        images: Mutex::new(Vec::new()),
-        invalidate_prefix: AtomicBool::new(false),
+        inner_tasks: watch::Sender::new(()),
+        output: Mutex::default(),
         progress: progress_tx,
     });
 
-    let mut sandbox_handle = spawn_js_sandbox(
-        args.code,
-        args.inputs_json,
-        tool_names,
-        Arc::clone(&state),
-        Arc::clone(&interrupted),
-        Arc::clone(&cpu_budget),
-    );
+    let mut sandbox_handle = spawn_js_sandbox(args, Arc::clone(&state), interrupted, Arc::clone(&cpu_budget));
     let mut live_log = String::new();
     let mut batch = Vec::new();
     let run_result = loop {
@@ -715,11 +645,7 @@ async fn execute_with_cpu_budget<F: Future<Output = ()> + Send>(
             };
         }
     };
-    state.wait_for_inner_tasks().await;
-
-    let console = state.take_console();
-    let images = state.take_images();
-    let invalidate_prefix = state.invalidate_prefix.load(Ordering::Acquire);
+    let BridgeOutput { console, images, invalidate_prefix } = state.finish().await;
 
     if outer_signal.is_cancelled() {
         let mut execution = error_result(ABORTED_MESSAGE);
@@ -742,10 +668,11 @@ async fn execute_with_cpu_budget<F: Future<Output = ()> + Send>(
         }
     };
 
-    let bounded =
-        tokio::task::spawn_blocking(move || bound_code_exec_output(&console, returned, &output_directory))
-            .await
-            .expect("code_exec output bounding completes while the runtime is running");
+    let bounded = tokio::task::spawn_blocking(move || {
+        bound_code_exec_output(console.text, returned, &output_directory)
+    })
+    .await
+    .expect("code_exec output bounding completes while the runtime is running");
 
     let mut execution = if is_error {
         ToolExecution::error(bounded.content)

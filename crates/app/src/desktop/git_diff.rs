@@ -85,7 +85,7 @@ pub(crate) async fn changed_files(cwd: &Path, shutdown: &CancellationToken) -> i
     };
     let (untracked_res, diff_res) = tokio::join!(
         ls_untracked(git, cwd, ".", shutdown),
-        run_git_diff(git, cwd, DIFF_SUMMARY_ARGS, &["--", "."], None, shutdown),
+        run_git_diff(git, cwd, DIFF_SUMMARY_ARGS, ".", None, shutdown),
     );
     let Some(untracked_out) = untracked_res? else {
         return Ok(Vec::new());
@@ -266,10 +266,9 @@ async fn single_file_diff(
     rel: &str,
     shutdown: &CancellationToken,
 ) -> io::Result<SingleDiff> {
-    let tail = ["--", rel];
     let (untracked_res, diff_res) = tokio::join!(
         ls_untracked(git, cwd, rel, shutdown),
-        run_git_diff(git, cwd, DIFF_PATCH_ARGS, &tail, Some(MAX_PATCH_STDOUT_BYTES), shutdown),
+        run_git_diff(git, cwd, DIFF_PATCH_ARGS, rel, Some(MAX_PATCH_STDOUT_BYTES), shutdown),
     );
     // Check ls-files first: outside a repo, `git diff HEAD` can error with "Could not access 'HEAD'".
     let Some(untracked) = untracked_res? else {
@@ -302,8 +301,7 @@ async fn resolve_tracked_diff_case(
     tried_disk: Option<&str>,
     shutdown: &CancellationToken,
 ) -> io::Result<Option<String>> {
-    let Some((names_out, _)) =
-        run_git_diff(git, cwd, &["--name-only", "-z"], &["--", "."], None, shutdown).await?
+    let Some((names_out, _)) = run_git_diff(git, cwd, &["--name-only", "-z"], ".", None, shutdown).await?
     else {
         return Ok(None);
     };
@@ -458,43 +456,26 @@ async fn collect_git_child(
     mut child: tokio::process::Child,
     stdout_limit: Option<usize>,
 ) -> io::Result<GitOutput> {
-    let mut child_stdout = child.stdout.take().expect("git stdout piped");
+    let child_stdout = child.stdout.take().expect("git stdout piped");
     let child_stderr = child.stderr.take().expect("git stderr piped");
+    let limit = stdout_limit.unwrap_or(usize::MAX);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     let read_stdout = async {
-        let mut buf = Vec::new();
-        let truncated = if let Some(limit) = stdout_limit {
-            child_stdout.take((limit + 1) as u64).read_to_end(&mut buf).await?;
-            let truncated = buf.len() > limit;
-            buf.truncate(limit);
-            truncated
-        } else {
-            child_stdout.read_to_end(&mut buf).await?;
-            drop(child_stdout);
-            false
-        };
-        Ok::<(Vec<u8>, bool), io::Error>((buf, truncated))
+        child_stdout.take(limit.saturating_add(1) as u64).read_to_end(&mut stdout).await?;
+        let truncated = stdout.len() > limit;
+        if truncated {
+            // Git can block on a full stdout pipe and keep stderr open indefinitely.
+            let _ = child.start_kill();
+            stdout.truncate(limit);
+        }
+        Ok::<_, io::Error>(truncated)
     };
     let read_stderr = async {
-        let mut buf = Vec::new();
-        let _ = child_stderr.take(MAX_STDERR_BYTES as u64).read_to_end(&mut buf).await;
-        buf
+        let _ = child_stderr.take(MAX_STDERR_BYTES as u64).read_to_end(&mut stderr).await;
+        Ok(())
     };
-    tokio::pin!(read_stdout);
-    tokio::pin!(read_stderr);
-    let mut stderr = None;
-    let (stdout, truncated) = loop {
-        tokio::select! {
-            res = &mut read_stdout => break res?,
-            buf = &mut read_stderr, if stderr.is_none() => stderr = Some(buf),
-        }
-    };
-    if truncated {
-        let _ = child.start_kill();
-    }
-    let stderr = match stderr {
-        Some(buf) => buf,
-        None => read_stderr.await,
-    };
+    let (truncated, ()) = tokio::try_join!(read_stdout, read_stderr)?;
     let status = child.wait().await?;
     Ok(GitOutput {
         stdout,
@@ -540,7 +521,7 @@ async fn run_git_diff(
     git: &Path,
     cwd: &Path,
     mode_args: &[&str],
-    tail_args: &[&str],
+    target: &str,
     stdout_limit: Option<usize>,
     shutdown: &CancellationToken,
 ) -> io::Result<Option<(Vec<u8>, bool)>> {
@@ -550,8 +531,7 @@ async fn run_git_diff(
             .iter()
             .copied()
             .chain(mode_args.iter().copied())
-            .chain([base.as_str()])
-            .chain(tail_args.iter().copied())
+            .chain([base.as_str(), "--", target])
             .collect();
         let out = run_git(git, cwd, &args, stdout_limit, shutdown).await?;
         if out.success {
@@ -596,12 +576,11 @@ fn count_lines_in_file(path: &Path, limit: usize, buf: &mut [u8]) -> io::Result<
     let Some((mut file, _)) = open_regular_file(path)? else {
         return Ok(None);
     };
-    let mut remaining = limit;
     let mut total_bytes = 0usize;
     let mut newlines = 0usize;
     let mut last_byte = 0u8;
-    while remaining > 0 {
-        let max_read = buf.len().min(remaining);
+    while total_bytes < limit {
+        let max_read = buf.len().min(limit - total_bytes);
         let read = match file.read(&mut buf[..max_read]) {
             Ok(0) => break,
             Ok(read) => read,
@@ -615,18 +594,17 @@ fn count_lines_in_file(path: &Path, limit: usize, buf: &mut [u8]) -> io::Result<
         newlines += chunk_newlines;
         total_bytes += read;
         last_byte = chunk[read - 1];
-        remaining -= read;
     }
     Ok(Some(finalize_line_count(newlines, total_bytes, last_byte)))
 }
 
 fn read_regular_bounded(path: &Path, limit: usize) -> io::Result<Option<(Vec<u8>, bool)>> {
-    let Some((mut file, len)) = open_regular_file(path)? else {
+    let Some((file, len)) = open_regular_file(path)? else {
         return Ok(None);
     };
     let cap = usize::try_from(len.min(limit as u64)).unwrap_or(limit).saturating_add(1);
     let mut buf = Vec::with_capacity(cap);
-    file.by_ref().take((limit + 1) as u64).read_to_end(&mut buf)?;
+    file.take((limit + 1) as u64).read_to_end(&mut buf)?;
     let truncated = buf.len() > limit;
     buf.truncate(limit);
     Ok(Some((buf, truncated)))

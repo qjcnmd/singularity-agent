@@ -185,10 +185,9 @@ impl EffortSliderState {
         drag: &Drag,
         variants_len: usize,
         selected_index: usize,
-        disabled: bool,
         rm: bool,
     ) -> Option<usize> {
-        if disabled || variants_len <= 1 {
+        if variants_len <= 1 {
             return None;
         }
         let last_index = variants_len - 1;
@@ -262,9 +261,8 @@ impl EffortSliderState {
     reason = "bounded UI/animation math intentionally narrows to f32/u32/u8/usize"
 )]
 pub fn effort_slider<S: 'static>(
-    variants: &[String],
+    variants: &[&str],
     selected_index: usize,
-    disabled: bool,
     sky: ModelPickerSky,
     tokens: &ThemeTokens,
     ui: &EffortSliderState,
@@ -292,7 +290,6 @@ pub fn effort_slider<S: 'static>(
     } else {
         ((target_ratio * last_index as f32).round() as usize).min(variants.len() - 1)
     };
-    let is_disabled = disabled || locked_full;
 
     let label_p = ui
         .label_anim_start
@@ -309,11 +306,11 @@ pub fn effort_slider<S: 'static>(
         )
         .child(el().grow(1.0));
     if !no_effort {
-        let mut title = text(variants[active_index].clone())
+        let mut title = text(variants[active_index])
             .font(TextStyle::new(12.0, 500.0).lh(15.6))
             .color(tokens.accent_ink)
             .opacity(0.2 + 0.8 * (1.0 - (1.0 - label_p).powi(2)));
-        if ui.kbd_focus && !is_disabled {
+        if ui.kbd_focus && !locked_full {
             title = title.border_sides([0.0, 0.0, 1.0, 0.0], tokens.accent_ink);
         }
         head = head.child(el().pt(2.0 * (1.0 - label_p)).child(title));
@@ -356,40 +353,32 @@ pub fn effort_slider<S: 'static>(
     let mut track = el()
         .key("effort-slider")
         .size(EFFORT_TRACK_WIDTH, EFFORT_SLIDER_HEIGHT)
-        .cursor(if is_disabled {
+        .cursor(if locked_full {
             Cursor::Default
         } else if ui.preview_ratio.is_some() {
             Cursor::Grabbing
         } else {
             Cursor::Grab
         })
-        .opacity(if is_disabled && !locked_full {
-            0.45
-        } else if locked_full {
-            0.92
-        } else {
-            1.0
-        })
-        .focusable(!is_disabled)
+        .opacity(if locked_full { 0.92 } else { 1.0 })
+        .focusable(!locked_full)
         .role("slider")
         .label("推理强度")
         .range_value(active_index as f64, 0.0, if no_effort { 0.0 } else { last_index as f64 })
         .range_step(1.0)
-        .disabled(is_disabled)
+        .disabled(locked_full)
         .on_hover_change(move |s: &mut S, over, _tx| {
             let st = ui_hover(s);
             st.hovered = over;
-            st.update_scale_target(is_disabled, reduced_motion);
+            st.update_scale_target(locked_full, reduced_motion);
         })
         .on_drag(move |s: &mut S, drag, _tx| {
-            if let Some(idx) =
-                ui_drag(s).handle_drag(drag, variants_len, safe_selected, is_disabled, reduced_motion)
-            {
+            if let Some(idx) = ui_drag(s).handle_drag(drag, variants_len, safe_selected, reduced_motion) {
                 commit_drag(s, idx);
             }
         })
         .on_key(move |s: &mut S, ev, _tx| {
-            if is_disabled || variants_len <= 1 {
+            if locked_full {
                 return false;
             }
             let st = ui_key(s);
@@ -414,29 +403,27 @@ pub fn effort_slider<S: 'static>(
         })
         .child(lane);
 
-    if !no_effort {
-        for i in 0..variants.len() {
-            let tick_ratio = if single_tier {
-                1.0
+    for i in 0..variants.len() {
+        let tick_ratio = if single_tier {
+            1.0
+        } else {
+            i as f32 / last_index as f32
+        };
+        let past = tick_ratio < visual_ratio - 0.02;
+        let mut dot = el()
+            .key(format!("effort-tier-{i}"))
+            .absolute(knob_center_x(tick_ratio) - 1.5, EFFORT_SLIDER_HEIGHT * 0.5 - 1.5)
+            .size(3.0, 3.0)
+            .radius(1.5)
+            .fill(if past {
+                hex("#ffffffd6")
             } else {
-                i as f32 / last_index as f32
-            };
-            let past = tick_ratio < visual_ratio - 0.02;
-            let mut dot = el()
-                .key(format!("effort-tier-{i}"))
-                .absolute(knob_center_x(tick_ratio) - 1.5, EFFORT_SLIDER_HEIGHT * 0.5 - 1.5)
-                .size(3.0, 3.0)
-                .radius(1.5)
-                .fill(if past {
-                    hex("#ffffffd6")
-                } else {
-                    color_mix_srgb(tokens.ink, Color::TRANSPARENT, 0.25)
-                });
-            if past {
-                dot = dot.box_shadow(shadow(0.0, 0.0, 1.0, hex("#ffffff55"), false));
-            }
-            track = track.child(dot);
+                color_mix_srgb(tokens.ink, Color::TRANSPARENT, 0.25)
+            });
+        if past {
+            dot = dot.box_shadow(shadow(0.0, 0.0, 1.0, hex("#ffffff55"), false));
         }
+        track = track.child(dot);
     }
 
     col()

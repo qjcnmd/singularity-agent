@@ -1,37 +1,28 @@
 use std::sync::Arc;
 
-use super::ConversationError;
 use super::actor::{SessionActor, WorkerKind};
+use super::{ConversationError, Reply, SubagentSnapshot};
+use crate::runtime::history::HistoryProjector;
 use protocol::{SessionFailure, SessionOperation, StreamEvent};
-use tokio::sync::oneshot;
 
 impl SessionActor {
     pub(super) fn on_subagents_updated(&mut self) {
         self.publish(StreamEvent::SubagentsUpdated {
-            session_id: self.thread_id.clone(),
+            session_id: self.resources.thread_id.clone(),
             phase: self.state.phase(),
             subagents: self.resources.handles.collaboration.list(),
         });
     }
 
-    pub(super) fn read_subagent(
-        &mut self,
-        agent_id: &str,
-        reply: oneshot::Sender<Result<super::SubagentSnapshot, ConversationError>>,
-    ) {
-        if !self.lifecycle.is_active() {
-            let _ = reply.send(Err(ConversationError::Busy));
-            return;
-        }
+    pub(super) fn read_subagent(&mut self, agent_id: &str, reply: Reply<SubagentSnapshot>) {
         let target = self.resources.handles.collaboration.history_target(agent_id);
-        self.spawn_worker(WorkerKind::Auxiliary, async move {
+        self.workers.spawn(WorkerKind::Auxiliary, async move {
             let result = tokio::task::spawn_blocking(move || {
                 let (dir, live) = target.map_err(ConversationError::Message)?;
                 let session =
                     agent::agent::child_session::history(&dir).map_err(ConversationError::Message)?;
-                let mut history = super::view::ConversationView::from_session(session.data(), 0)
-                    .snapshot_history()
-                    .map_err(ConversationError::Session)?;
+                let data = session.data();
+                let mut history = HistoryProjector::from_session(data).snapshot(data.summary())?;
                 let events = live.map(|live| {
                     live.activity.merge_turn(&mut history, &live.turn_id);
                     (live.turn_id, live.events)
@@ -44,13 +35,9 @@ impl SessionActor {
         });
     }
 
-    pub(super) fn stop_background_task(
-        &mut self,
-        task_id: String,
-        reply: oneshot::Sender<Result<(), ConversationError>>,
-    ) {
+    pub(super) fn stop_background_task(&mut self, task_id: String, reply: Reply) {
         let tasks = Arc::clone(&self.resources.handles.bash_tasks);
-        self.spawn_worker(WorkerKind::Auxiliary, async move {
+        self.workers.spawn(WorkerKind::Auxiliary, async move {
             let result = tasks.stop(&task_id).await.map_err(ConversationError::Message);
             let _ = reply.send(result);
         });
@@ -59,11 +46,7 @@ impl SessionActor {
     pub(super) fn on_background_update(&mut self, update: agent::tools::BashTaskUpdate) {
         match update {
             agent::tools::BashTaskUpdate::Updated(task) => {
-                let running = task.state.is_running();
                 self.publish_background_task(task.into());
-                if !running {
-                    self.begin_pending_operation();
-                }
             }
             agent::tools::BashTaskUpdate::Failed { task, error } => {
                 self.set_background_failure(error);
@@ -76,7 +59,7 @@ impl SessionActor {
     fn publish_background_task(&mut self, task: protocol::VisibleBackgroundTask) {
         let phase = self.state.phase();
         self.publish(StreamEvent::BackgroundTaskUpdated {
-            session_id: self.thread_id.clone(),
+            session_id: self.resources.thread_id.clone(),
             payload: Box::new(protocol::BackgroundTaskUpdate { phase, task }),
         });
     }
@@ -87,7 +70,7 @@ impl SessionActor {
     }
 
     fn set_background_failure(&mut self, message: String) {
-        self.state.pause_background_resume(&self.resources.steering_inbox);
+        self.state.pause_background_resume(&self.resources.handles.steering_inbox);
         self.view.failure = Some(SessionFailure {
             source: SessionOperation::Turn,
             error: protocol::TurnErrorDetail { message, item_id: None },

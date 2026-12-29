@@ -367,9 +367,9 @@ pub(super) fn render_tool_output<S: 'static>(
             },
         );
     }
-    let params = serde_json::to_string_pretty(args).unwrap_or_default();
+    let params = serde_json::to_string_pretty(args).expect("JSON values are serializable");
     let mut section = col().w_full();
-    if !params.is_empty() && params != "{}" {
+    if params != "{}" {
         section = section.child(tool_section("参数", &params, false, tokens));
     }
     if !raw_output.is_empty() {

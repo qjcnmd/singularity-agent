@@ -7,13 +7,14 @@ use protocol::{
     RedactedModelCatalog, RedactedProvider, RedactedWebSearchConfig,
 };
 
-use super::selection::{ProviderConfig, SelectedModel, resolve_model_definition, resolve_model_selection};
+use super::selection::{resolve_model_definition, resolve_model_selection};
 use super::user::{
     UserConfigFile, UserConfigModel, UserConfigProvider, UserConfigWebSearch, read_model_config,
     read_user_config_file, write_user_config_file,
 };
-use super::{configuration_error, validate_api_key, validate_base_url, validate_identifier};
+use super::{ApiKey, configuration_error, validate_base_url, validate_identifier};
 use crate::error::ProviderError;
+use crate::types::ProviderMessageMetadata;
 use crate::web::{DEFAULT_WEB_SEARCH_BASE_URL, WebSearchAccess};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,12 @@ impl ModelConfigurationSnapshot {
     }
 }
 
+pub(crate) struct ResolvedModel {
+    pub(crate) target: ProviderMessageMetadata,
+    pub(crate) limits: ModelConfigurationSnapshot,
+    pub(crate) api_key: ApiKey,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelConfigManager {
     directory: PathBuf,
@@ -35,18 +42,29 @@ pub struct ModelConfigManager {
 }
 
 impl ModelConfigManager {
-    pub(crate) fn resolve(
-        &self,
-        selection: &ModelSelection,
-    ) -> Result<(ProviderConfig, SelectedModel), ProviderError> {
+    pub(crate) fn resolve(&self, selection: &ModelSelection) -> Result<ResolvedModel, ProviderError> {
         let config = read_model_config(&self.directory)?.ok_or_else(|| {
             configuration_error(format!("缺少提供方配置：{}", crate::USER_CONFIG_FILE_NAME))
         })?;
-        resolve_model_selection(&config, selection)
+        let (provider, limits, api_key) = resolve_model_selection(&config, selection)?;
+        let path = match provider.api_protocol {
+            ProviderApiProtocol::Messages => "/messages",
+            ProviderApiProtocol::Responses => "/responses",
+        };
+        Ok(ResolvedModel {
+            target: ProviderMessageMetadata {
+                protocol: provider.api_protocol,
+                provider_name: selection.provider.clone(),
+                model_name: selection.model.clone(),
+                endpoint: crate::provider::endpoint(&provider.base_url, path),
+            },
+            limits,
+            api_key,
+        })
     }
 
     pub fn validate_selection(&self, selection: &ModelSelection) -> Result<u64, ProviderError> {
-        self.resolve(selection).map(|(_, selected)| u64::from(selected.max_context_tokens))
+        self.resolve(selection).map(|model| model.limits.context_window())
     }
 
     pub fn context_window(&self, selection: &ModelSelection) -> Option<u64> {
@@ -54,6 +72,7 @@ impl ModelConfigManager {
         let model = config.providers.get(&selection.provider)?.models.get(&selection.model)?;
         (model.max_context_tokens > 0).then(|| u64::from(model.max_context_tokens))
     }
+
     pub fn remove_provider(&self, provider_id: &str) -> Result<RedactedModelCatalog, ProviderError> {
         let _write = self.lock_write();
         let mut data = read_user_config_file(&self.directory)?
@@ -61,9 +80,7 @@ impl ModelConfigManager {
         if data.providers.remove(provider_id).is_none() {
             return Err(configuration_error(format!("模型提供方不存在：{provider_id}")));
         }
-        clear_invalid_default_selection(&mut data);
-        write_user_config_file(&self.directory, &data)?;
-        Ok(catalog_from_data(&data))
+        self.write_providers(data)
     }
 
     pub async fn discover_models(
@@ -80,7 +97,7 @@ impl ModelConfigManager {
         let normalized_url = crate::provider::canonical_base_url(base_url);
         let target_url = validate_base_url(normalized_url)?;
         let api_key = match api_key {
-            Some(key) => resolve_api_key(Some(key), None, &target_url, PROVIDER_ORIGIN_CHANGE_ERROR)?,
+            Some(key) => ApiKey::parse(key)?,
             None => {
                 let manager = Arc::clone(self);
                 let provider_id = provider_id.to_owned();
@@ -107,12 +124,12 @@ impl ModelConfigManager {
 
     pub fn redacted_catalog(&self) -> RedactedModelCatalog {
         match read_model_config(&self.directory) {
-            Ok(Some(data)) => {
-                warn_if_malformed_web_search(data.web_search.as_ref());
-                catalog_from_data(&data)
-            }
-            Ok(None) => empty_catalog(None, redacted_web_search(None)),
-            Err(error) => empty_catalog(Some(error.to_string()), redacted_web_search(None)),
+            Ok(Some(data)) => catalog_from_data(data),
+            Ok(None) => catalog_from_data(UserConfigFile::default()),
+            Err(error) => RedactedModelCatalog {
+                error: Some(error.to_string()),
+                ..catalog_from_data(UserConfigFile::default())
+            },
         }
     }
 
@@ -139,16 +156,22 @@ impl ModelConfigManager {
         config.providers.insert(
             input.provider_id,
             UserConfigProvider {
-                api_key: key,
+                api_key: key.as_str().to_owned(),
                 api_protocol: input.api_protocol,
                 display_name: input.display_name.filter(|name| !name.trim().is_empty()),
                 base_url,
                 models,
             },
         );
-        clear_invalid_default_selection(&mut config);
+        self.write_providers(config)
+    }
+
+    fn write_providers(&self, mut config: UserConfigFile) -> Result<RedactedModelCatalog, ProviderError> {
+        if default_selection_error(&config).is_some() {
+            config.default_model = None;
+        }
         write_user_config_file(&self.directory, &config)?;
-        Ok(catalog_from_data(&config))
+        Ok(catalog_from_data(config))
     }
 
     pub fn save_web_search(
@@ -166,15 +189,18 @@ impl ModelConfigManager {
             &target_url,
             "更改联网搜索 API 地址时，请重新填写或清除 API 密钥。",
         )?;
-        config.web_search = Some(UserConfigWebSearch { base_url: normalized_url, api_key: key });
+        config.web_search = Some(UserConfigWebSearch {
+            base_url: normalized_url,
+            api_key: key.as_str().to_owned(),
+        });
         write_user_config_file(&self.directory, &config)?;
-        Ok(catalog_from_data(&config))
+        Ok(catalog_from_data(config))
     }
 
     pub fn web_search_access(&self) -> Option<WebSearchAccess> {
         let web = read_user_config_file(&self.directory).ok()??.web_search?;
-        let base_url = validate_web_search(&web)?.to_string();
-        Some(WebSearchAccess::new(base_url, web.api_key))
+        let (base_url, api_key) = validate_web_search(&web).ok()??;
+        Some(WebSearchAccess::new(base_url.to_owned(), api_key))
     }
 
     fn lock_write(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -192,38 +218,21 @@ fn model_definitions(
         if definitions.contains_key(&model.model_id) {
             return Err(configuration_error(format!("同一提供方的模型标识不能重复：{}", model.model_id)));
         }
-        let (model_id, configured) = model_definition(model, provider_protocol)?;
+        let model_id = model.model_id;
+        let configured = UserConfigModel {
+            max_context_tokens: model
+                .max_context_tokens
+                .ok_or_else(|| configuration_error(format!("模型 {model_id} 请填写上下文窗口。")))?,
+            max_output_tokens: model
+                .max_output_tokens
+                .ok_or_else(|| configuration_error(format!("模型 {model_id} 请填写最大输出 Token。")))?,
+            reasoning_variants: model.reasoning_variants,
+            icon: model.icon.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+        };
+        resolve_model_definition(&configured, provider_protocol, &model_id, None)?;
         definitions.insert(model_id, configured);
     }
     Ok(definitions)
-}
-
-fn model_definition(
-    model: ModelConfigurationInput,
-    provider_protocol: ProviderApiProtocol,
-) -> Result<(String, UserConfigModel), ProviderError> {
-    let configured = UserConfigModel {
-        max_context_tokens: model
-            .max_context_tokens
-            .ok_or_else(|| configuration_error(format!("模型 {} 请填写上下文窗口。", model.model_id)))?,
-        max_output_tokens: model
-            .max_output_tokens
-            .ok_or_else(|| configuration_error(format!("模型 {} 请填写最大输出 Token。", model.model_id)))?,
-        reasoning_variants: model.reasoning_variants,
-        icon: model.icon.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
-    };
-    resolve_model_definition(&configured, provider_protocol, &model.model_id, None)?;
-    Ok((model.model_id, configured))
-}
-
-fn clear_invalid_default_selection(config: &mut UserConfigFile) {
-    if config
-        .default_model
-        .as_ref()
-        .is_some_and(|selected| resolve_model_selection(config, selected).is_err())
-    {
-        config.default_model = None;
-    }
 }
 
 const PROVIDER_ORIGIN_CHANGE_ERROR: &str = "更改提供方 API 地址时，请重新填写 API 密钥。";
@@ -233,21 +242,18 @@ fn resolve_api_key(
     existing: Option<(&str, &str)>,
     target_url: &reqwest::Url,
     origin_change_error: &str,
-) -> Result<String, ProviderError> {
-    let key = match api_key {
-        Some(value) => value.to_string(),
-        None => match existing.filter(|(_, key)| !key.is_empty()) {
-            Some((existing_url, existing_key)) => {
-                if !same_url_origin(existing_url, target_url) {
-                    return Err(configuration_error(origin_change_error));
-                }
-                existing_key.to_string()
+) -> Result<ApiKey, ProviderError> {
+    let key = match (api_key, existing) {
+        (Some(value), _) => value,
+        (None, Some((existing_url, existing_key))) if !existing_key.is_empty() => {
+            if !same_url_origin(existing_url, target_url) {
+                return Err(configuration_error(origin_change_error));
             }
-            None => String::new(),
-        },
+            existing_key
+        }
+        _ => "",
     };
-    validate_api_key(&key)?;
-    Ok(key)
+    ApiKey::parse(key)
 }
 
 fn web_search_base_url(raw: &str) -> &str {
@@ -263,83 +269,62 @@ fn same_url_origin(existing_url: &str, target_url: &reqwest::Url) -> bool {
     reqwest::Url::parse(existing_url).is_ok_and(|existing| existing.origin() == target_url.origin())
 }
 
-fn warn_if_malformed_web_search(web: Option<&UserConfigWebSearch>) {
-    let Some(web) = web else {
-        return;
-    };
-    if let Err(error) = validate_api_key(&web.api_key) {
-        tracing::warn!(reason = %error, "ignoring malformed web_search api_key in config");
-    }
+fn validate_web_search(web: &UserConfigWebSearch) -> Result<Option<(&str, ApiKey)>, ProviderError> {
+    let api_key = ApiKey::parse(&web.api_key)?;
     let base_url = crate::provider::canonical_base_url(web_search_base_url(&web.base_url));
-    if let Err(error) = validate_base_url(base_url) {
-        tracing::warn!(reason = %error, "ignoring malformed web_search base_url in config");
-    }
-}
-
-fn validate_web_search(web: &UserConfigWebSearch) -> Option<&str> {
-    if web.api_key.is_empty() || validate_api_key(&web.api_key).is_err() {
-        return None;
-    }
-    let base_url = crate::provider::canonical_base_url(web_search_base_url(&web.base_url));
-    validate_base_url(base_url).ok()?;
-    Some(base_url)
+    validate_base_url(base_url)?;
+    Ok((!web.api_key.is_empty()).then_some((base_url, api_key)))
 }
 
 fn redacted_web_search(web: Option<&UserConfigWebSearch>) -> RedactedWebSearchConfig {
+    let credential_configured = web.is_some_and(|web| match validate_web_search(web) {
+        Ok(access) => access.is_some(),
+        Err(error) => {
+            tracing::warn!(reason = %error, "ignoring malformed web_search in config");
+            false
+        }
+    });
     RedactedWebSearchConfig {
         base_url: web_search_base_url(web.map_or("", |w| w.base_url.as_str())).to_string(),
-        credential_configured: web.and_then(validate_web_search).is_some(),
+        credential_configured,
     }
 }
 
-fn empty_catalog(error: Option<String>, web_search: RedactedWebSearchConfig) -> RedactedModelCatalog {
-    RedactedModelCatalog {
-        error,
-        default_selection: None,
-        providers: Vec::new(),
-        web_search,
-    }
+fn default_selection_error(config: &UserConfigFile) -> Option<ProviderError> {
+    resolve_model_selection(config, config.default_model.as_ref()?).err()
 }
 
-fn catalog_from_data(data: &UserConfigFile) -> RedactedModelCatalog {
+fn catalog_from_data(mut data: UserConfigFile) -> RedactedModelCatalog {
     let web_search = redacted_web_search(data.web_search.as_ref());
-    if data.providers.is_empty() {
-        return empty_catalog(None, web_search);
+    if data.providers.values().all(|provider| provider.models.is_empty()) {
+        data.default_model = None;
     }
-    let selection = match data.default_model.as_ref() {
-        Some(selection) => resolve_model_selection(data, selection).map(|_| ()),
-        None => Ok(()),
-    };
-    let (error, default_selection) = match selection {
-        _ if data.providers.values().all(|provider| provider.models.is_empty()) => (None, None),
-        Ok(()) => (None, data.default_model.clone()),
-        Err(error) => (Some(error.to_string()), data.default_model.clone()),
-    };
+    let error = default_selection_error(&data).map(|error| error.to_string());
     let providers = data
         .providers
-        .iter()
+        .into_iter()
         .map(|(provider_id, provider)| RedactedProvider {
             api_protocol: provider.api_protocol,
-            provider_id: provider_id.clone(),
-            display_name: provider.display_name.clone(),
-            base_url: provider.base_url.clone(),
+            provider_id,
+            display_name: provider.display_name,
+            base_url: provider.base_url,
             credential_configured: !provider.api_key.is_empty(),
             models: provider
                 .models
-                .iter()
+                .into_iter()
                 .map(|(model_id, model)| RedactedModel {
-                    model_id: model_id.clone(),
+                    model_id,
                     max_context_tokens: model.max_context_tokens,
                     max_output_tokens: model.max_output_tokens,
-                    reasoning_variants: model.reasoning_variants.clone(),
-                    icon: model.icon.clone(),
+                    reasoning_variants: model.reasoning_variants,
+                    icon: model.icon,
                 })
                 .collect(),
         })
         .collect();
     RedactedModelCatalog {
         error,
-        default_selection,
+        default_selection: data.default_model,
         providers,
         web_search,
     }

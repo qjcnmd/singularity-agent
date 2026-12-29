@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 
 use model::{ContentBlock, Message, ModelToolCall, ProviderBlockMetadata, ProviderMessageMetadata};
 use proptest::prelude::*;
@@ -10,23 +9,7 @@ use super::{
     BashStatus, CompactionEntry, LedgerRecord, MessageDisplay, RewindMessage, SessionEntry, SessionError,
     SessionStore, clearing, compaction, context,
 };
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("singularity-session-prop-{tag}-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use crate::tests::TempDir;
 
 fn open_test_session(tag: &str) -> (TempDir, SessionStore, String, super::SessionManager) {
     let tmp = TempDir::new(tag);

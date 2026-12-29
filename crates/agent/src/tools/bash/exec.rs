@@ -17,7 +17,7 @@ use tokio::time::{Instant, Interval};
 use tokio_util::sync::CancellationToken;
 
 use crate::tools::output::{CaptureState, SandboxCapture, SizeDisplay};
-use crate::tools::registry::{ABORTED_MESSAGE, OutputBudget, ToolDisplay, ToolExecution};
+use crate::tools::registry::{ABORTED_MESSAGE, OutputBudget, ToolExecution};
 
 use super::pump::OutputStreams;
 #[cfg(windows)]
@@ -130,12 +130,8 @@ fn run_blocking_inline<R>(operation: impl FnOnce() -> R) -> R {
 }
 
 impl Process {
-    pub(super) fn persist_output(&mut self) {
-        run_blocking_inline(|| self.capture.persist());
-    }
-
-    pub(super) fn discard_sandbox_raw(&mut self) {
-        self.capture.discard_sandbox_raw();
+    pub(super) fn prepare_background(&mut self) -> (String, CommandOutputSnapshot) {
+        run_blocking_inline(|| self.capture.prepare_background())
     }
 
     fn ingest(&mut self, chunk: &str) {
@@ -151,6 +147,7 @@ impl Process {
         cwd: &Path,
         output_directory: &Path,
         output_budget: OutputBudget,
+        signal: CancellationToken,
     ) -> Result<Self, String> {
         let command_text = run.command.clone();
         let cwd = cwd.to_path_buf();
@@ -196,6 +193,10 @@ impl Process {
                 .wrap(KillOnDrop);
             #[cfg(unix)]
             wrapped.wrap(ProcessGroup::leader()).wrap(KillOnDrop);
+            // The blocking pool can queue launches past cancellation.
+            if signal.is_cancelled() {
+                return Err(ABORTED_MESSAGE.to_owned());
+            }
             let child = wrapped
                 .spawn()
                 .map_err(|error| format!("failed to spawn shell {}: {error}", shell.display()))?;
@@ -255,10 +256,6 @@ impl Process {
                 return ProcessEvent::Progress(display);
             }
         }
-    }
-
-    pub(super) fn display_output(&self) -> String {
-        self.capture.display_output()
     }
 
     pub(super) fn model_output(&self) -> CommandOutputSnapshot {
@@ -329,21 +326,16 @@ fn build_finished_execution(
             finished_output(finished.model_content, finished.model_spill_note.as_deref(), outcome, truncated),
             false,
         ),
-        Some(SandboxCapture::Ok(raw)) => (finished_sandbox_output(raw, outcome, truncated), false),
-        Some(SandboxCapture::Overflowed { total_bytes, max_bytes }) => {
-            let mut msg = format!(
+        Some(SandboxCapture::Raw { content, .. }) => {
+            (finished_sandbox_output(content, outcome, truncated), false)
+        }
+        Some(SandboxCapture::Overflowed { max_bytes }) => {
+            let msg = format!(
                 "Command output exceeded sandbox limit ({}; {} total).",
                 SizeDisplay(max_bytes as u64, ""),
-                SizeDisplay(total_bytes as u64, ""),
+                SizeDisplay(finished.model_snapshot.total_bytes, ""),
             );
-            append_outcome_status(&mut msg, outcome);
-            if truncated {
-                append_status(&mut msg, OUTPUT_TRUNCATED_BACKGROUND_NOTE);
-            }
-            if let Some(note) = finished.model_spill_note.as_deref() {
-                append_status(&mut msg, note);
-            }
-            (msg, true)
+            (finished_output(msg, finished.model_spill_note.as_deref(), outcome, truncated), true)
         }
     };
     let bash_status = match outcome {
@@ -358,10 +350,7 @@ fn build_finished_execution(
     }
     .with_bash_status(bash_status)
     .with_spill_path(finished.model_snapshot.full_output.clone())
-    .with_display(ToolDisplay {
-        output: ui_display,
-        background_task_id: None,
-    });
+    .with_display(ui_display, None);
     execution.set_duration_ms(app_core::duration_millis(started.elapsed()));
     (execution, finished.model_snapshot)
 }

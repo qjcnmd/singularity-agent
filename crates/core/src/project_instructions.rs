@@ -19,14 +19,9 @@ pub fn load_agent_instructions_selected(
     }
     let cwd = crate::canonicalize_workspace(cwd)?;
     let root = crate::workspace::project_root(&cwd)?;
-    let (global_dir, home_key) = match std::fs::canonicalize(home) {
-        Ok(canonical_home) => {
-            let key = crate::workspace_key(&canonical_home);
-            (canonical_home, key)
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            (home.to_path_buf(), crate::workspace_key(home))
-        }
+    let global_dir = match std::fs::canonicalize(home) {
+        Ok(canonical_home) => canonical_home,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => home.to_path_buf(),
         Err(error) => {
             return Err(format!(
                 "cannot inspect project instruction directory ({}): {error}",
@@ -34,17 +29,9 @@ pub fn load_agent_instructions_selected(
             ));
         }
     };
-    let directories = std::iter::once((global_dir, true)).chain(
-        instruction_directories(&root, &cwd)
-            .into_iter()
-            .filter(|directory| crate::workspace_key(directory) != home_key)
-            .map(|directory| (directory, false)),
-    );
+    let directories = instruction_directories(&root, &cwd, &global_dir, include_global, include_project);
     let mut files = Vec::new();
     for (directory, global) in directories {
-        if (global && !include_global) || (!global && !include_project) {
-            continue;
-        }
         let path = directory.join(PROJECT_INSTRUCTIONS_FILE_NAME);
         let content = match std::fs::read_to_string(&path) {
             Ok(content) => content,
@@ -76,18 +63,27 @@ pub struct InstructionFile {
     pub global: bool,
 }
 
-fn instruction_directories(workspace_root: &Path, cwd: &Path) -> Vec<PathBuf> {
+fn instruction_directories<'a>(
+    workspace_root: &Path,
+    cwd: &'a Path,
+    home: &'a Path,
+    include_global: bool,
+    include_project: bool,
+) -> Vec<(&'a Path, bool)> {
     let mut directories = Vec::new();
-    let mut reached_root = false;
-    for ancestor in cwd.ancestors() {
-        directories.push(ancestor.to_path_buf());
-        if ancestor == workspace_root {
-            reached_root = true;
-            break;
+    if include_project {
+        let home_key = crate::WorkspaceKey::from_path(home);
+        for directory in cwd.ancestors() {
+            if crate::WorkspaceKey::from_path(directory) != home_key {
+                directories.push((directory, false));
+            }
+            if directory == workspace_root {
+                break;
+            }
         }
     }
-    if !reached_root {
-        return vec![cwd.to_path_buf()];
+    if include_global {
+        directories.push((home, true));
     }
     directories.reverse();
     directories

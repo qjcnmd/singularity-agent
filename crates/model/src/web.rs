@@ -7,8 +7,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{ModelErrorKind, ProviderError, bounded_redacted_diagnostic};
 use crate::transport::http::{
-    BoundedBodyReadError, cached_client, provider_cancelled_error, provider_future, provider_transport_error,
-    read_bounded_body, transport_error_source,
+    MAX_HTTP_ERROR_BODY_BYTES, cached_client, provider_future, provider_transport_error, read_bounded_body,
+    transport_error_source,
 };
 
 pub(crate) const DEFAULT_WEB_SEARCH_BASE_URL: &str = "https://api.deepseek.com";
@@ -17,7 +17,6 @@ const MAX_FETCH_URL_CHARS: usize = 8192;
 const WEB_CONNECT_TIMEOUT_SECONDS: u64 = 15;
 const WEB_READ_TIMEOUT_SECONDS: u64 = 60;
 const MAX_WEB_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_WEB_ERROR_BYTES: usize = 64 * 1024;
 
 pub fn validate_fetch_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -41,7 +40,7 @@ pub fn validate_fetch_url(raw: &str) -> Result<String, String> {
 #[derive(Clone)]
 pub struct WebSearchAccess {
     base_url: String,
-    api_key: String,
+    api_key: crate::config::ApiKey,
 }
 
 impl fmt::Debug for WebSearchAccess {
@@ -54,7 +53,7 @@ impl fmt::Debug for WebSearchAccess {
 }
 
 impl WebSearchAccess {
-    pub(crate) fn new(base_url: String, api_key: String) -> Self {
+    pub(crate) fn new(base_url: String, api_key: crate::config::ApiKey) -> Self {
         Self { base_url, api_key }
     }
 
@@ -65,10 +64,10 @@ impl WebSearchAccess {
         cancellation: &CancellationToken,
     ) -> Result<Res, ProviderError> {
         let client = web_client()?;
-        let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
+        let url = crate::provider::endpoint(&self.base_url, path);
         let request = client
             .post(url)
-            .bearer_auth(&self.api_key)
+            .bearer_auth(self.api_key.as_str())
             .header(reqwest::header::ACCEPT, "application/json")
             .json(body);
         let response = provider_future(cancellation, request.send()).await?;
@@ -76,16 +75,12 @@ impl WebSearchAccess {
         let limit = if status.is_success() {
             MAX_WEB_RESPONSE_BYTES + 1
         } else {
-            MAX_WEB_ERROR_BYTES
+            MAX_HTTP_ERROR_BODY_BYTES
         };
-        let bytes = match read_bounded_body(response, limit, Some(cancellation)).await {
-            Ok(bytes) => bytes,
-            Err(BoundedBodyReadError::Cancelled) => return Err(provider_cancelled_error()),
-            Err(BoundedBodyReadError::Transport(error)) => return Err(provider_transport_error(error)),
-        };
+        let bytes = read_bounded_body(response, limit, cancellation, provider_transport_error).await?;
         if !status.is_success() {
             let detail = String::from_utf8_lossy(&bytes);
-            let message = bounded_redacted_diagnostic(detail.trim(), &self.api_key);
+            let message = bounded_redacted_diagnostic(detail.trim(), self.api_key.as_str());
             let suffix = if message.is_empty() {
                 String::new()
             } else {

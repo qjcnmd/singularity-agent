@@ -53,22 +53,7 @@ function Get-NormalizedPath([string]$Path) {
     return $full
 }
 
-function Test-PathsEqual([string]$Left, [string]$Right) {
-    if ([string]::IsNullOrWhiteSpace($Left) -or [string]::IsNullOrWhiteSpace($Right)) { return $false }
-    return [string]::Equals((Get-NormalizedPath $Left), (Get-NormalizedPath $Right), [System.StringComparison]::OrdinalIgnoreCase)
-}
-
-function Test-IsReparsePoint([string]$Path) {
-    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return $false }
-    return (([System.IO.File]::GetAttributes($Path) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
-}
-
-function Get-Prop([object]$Obj, [string]$Name) {
-    if ($null -eq $Obj) { return $null }
-    $prop = $Obj.PSObject.Properties[$Name]
-    if ($null -eq $prop) { return $null }
-    return $prop.Value
-}
+. (Join-Path $PSScriptRoot 'desktop-common.ps1')
 
 function Get-Sha256([string]$Path) {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -91,145 +76,87 @@ function Remove-DirWithRetry([string]$DirPath) {
     }
 }
 
-function Build-DesktopArtifact([string]$ProfileName) {
-    Push-Location $repoRoot
-    try {
-        $cargoArgs = [System.Collections.Generic.List[string]]::new()
-        foreach ($arg in @('build', '-p', 'desktop', '--bin', 'singularity-desktop', '--locked', '--message-format=json-render-diagnostics')) {
-            $cargoArgs.Add($arg)
-        }
-        if ($ProfileName -ne 'debug') {
-            $cargoArgs.Add('--profile'); $cargoArgs.Add($ProfileName)
-        }
-        $stdoutLines = @(& cargo @cargoArgs)
-        if ($LASTEXITCODE -ne 0) {
-            throw "Cargo build failed ($LASTEXITCODE): cargo $($cargoArgs -join ' ')"
-        }
-        $exePath = ''
-        foreach ($line in $stdoutLines) {
-            if (-not $line -or -not $line.TrimStart().StartsWith('{')) { continue }
-            $msg = try { $line | ConvertFrom-Json } catch { continue }
-            if ((Get-Prop $msg 'reason') -cne 'compiler-artifact') { continue }
-            $target = Get-Prop $msg 'target'
-            $exe = [string](Get-Prop $msg 'executable')
-            if ($target -and ([string](Get-Prop $target 'name') -ceq 'singularity-desktop') -and $exe) {
-                $exePath = Get-NormalizedPath $exe
-            }
-        }
-        if (-not $exePath -or -not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
-            throw 'Cargo build succeeded but did not report an existing singularity-desktop executable.'
-        }
-        return $exePath
-    } finally {
-        Pop-Location
-    }
-}
-
 function Inspect-SameNameProcesses([string]$NormalizedTarget) {
     $targetFileName = [System.IO.Path]::GetFileName($NormalizedTarget)
     $targetBaseName = [System.IO.Path]::GetFileNameWithoutExtension($NormalizedTarget)
-    $escapedName = $targetFileName.Replace("'", "''")
+    $escapedName = $targetFileName.Replace("'", "\'")
 
-    $candidates = @{}
+    $candidates = [System.Collections.Generic.HashSet[int]]::new()
     try {
         foreach ($wmi in @(Get-CimInstance -ClassName Win32_Process -Filter "Name = '$escapedName'" -ErrorAction Stop)) {
-            $pidInt = [int]$wmi.ProcessId
-            $candidates[$pidInt] = [string]$wmi.ExecutablePath
+            [void]$candidates.Add([int]$wmi.ProcessId)
         }
     } catch {
         throw "Unable to enumerate processes for '$targetFileName' via Win32_Process: $_"
     }
-    foreach ($p in @(Get-Process -Name $targetBaseName -ErrorAction SilentlyContinue)) {
-        if (-not $candidates.ContainsKey($p.Id)) {
-            $candidates[$p.Id] = ''
-        }
+    $name = [System.Management.Automation.WildcardPattern]::Escape($targetBaseName)
+    foreach ($p in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
+        [void]$candidates.Add($p.Id)
     }
 
     $matched = [System.Collections.Generic.List[object]]::new()
-    $otherSameName = [System.Collections.Generic.List[object]]::new()
-    $unverifiable = [System.Collections.Generic.List[object]]::new()
-
-    foreach ($entry in $candidates.GetEnumerator()) {
-        $procId = [int]$entry.Key
+    $otherCount = 0
+    $unverifiable = [System.Collections.Generic.List[string]]::new()
+    foreach ($procId in $candidates) {
         $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
         if (-not $proc) { continue }
-
-        $actualPath = [string]$entry.Value
+        # The PID may have been reused since enumeration. Check the live process we would close.
+        $actualPath = try { $proc.MainModule.FileName } catch { '' }
         if ([string]::IsNullOrWhiteSpace($actualPath)) {
-            try {
-                $actualPath = [string]$proc.MainModule.FileName
-            } catch {
-                $actualPath = ''
+            if (-not $proc.HasExited) {
+                $unverifiable.Add("PID $procId ($($proc.ProcessName): executable path unavailable)")
             }
-        }
-        if ([string]::IsNullOrWhiteSpace($actualPath)) {
-            $unverifiable.Add([pscustomobject]@{ Pid = $procId; Name = $proc.ProcessName; Reason = 'executable path unavailable' })
-            continue
-        }
-
-        $normActual = Get-NormalizedPath $actualPath
-        if (Test-PathsEqual $normActual $NormalizedTarget) {
-            $matched.Add([pscustomobject]@{ Pid = $procId; Path = $normActual; Process = $proc })
+        } elseif (Test-PathsEqual $actualPath $NormalizedTarget) {
+            $matched.Add($proc)
         } else {
-            $otherSameName.Add([pscustomobject]@{ Pid = $procId; Path = $normActual })
+            $otherCount++
         }
     }
 
     return [pscustomobject]@{
         Matched       = @($matched)
-        OtherSameName = @($otherSameName)
+        OtherCount    = $otherCount
         Unverifiable  = @($unverifiable)
     }
+}
+
+function Request-WindowClose([System.Diagnostics.Process]$Process, [int]$WaitSeconds) {
+    $deadline = (Get-Date).AddSeconds($WaitSeconds)
+    while ((Get-Date) -lt $deadline -and -not $Process.HasExited) {
+        $Process.Refresh()
+        if ($Process.MainWindowHandle -ne [IntPtr]::Zero) {
+            return $Process.CloseMainWindow()
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    return $Process.HasExited
 }
 
 function Request-GracefulExitForTarget([string]$NormalizedTarget, [int]$TimeoutSeconds) {
     $scan = Inspect-SameNameProcesses $NormalizedTarget
     if ($scan.Unverifiable.Count -gt 0) {
-        $details = ($scan.Unverifiable | ForEach-Object { "PID $($_.Pid) ($($_.Name): $($_.Reason))" }) -join ', '
+        $details = $scan.Unverifiable -join ', '
         throw "Blocked: cannot verify executable path for same-name process(es) [$details]. Original package and all processes were preserved."
     }
     if ($scan.Matched.Count -eq 0) {
-        return [pscustomobject]@{ ClosedPids = @(); UntouchedOtherCount = $scan.OtherSameName.Count }
+        return [pscustomobject]@{ ClosedPids = @(); UntouchedOtherCount = $scan.OtherCount }
     }
 
     $closedPids = [System.Collections.Generic.List[int]]::new()
-    foreach ($item in $scan.Matched) {
-        $proc = $item.Process
-        $proc.Refresh()
+    foreach ($proc in $scan.Matched) {
         if ($proc.HasExited) { continue }
-
-        $closeRequested = $false
-        $handleDeadline = (Get-Date).AddSeconds([Math]::Min(2, $TimeoutSeconds))
-        while ((Get-Date) -lt $handleDeadline -and -not $proc.HasExited) {
-            $proc.Refresh()
-            if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
-                $closeRequested = $proc.CloseMainWindow()
-                break
-            }
-            Start-Sleep -Milliseconds 100
+        if (-not (Request-WindowClose $proc ([Math]::Min(2, $TimeoutSeconds))) -and -not $proc.HasExited) {
+            throw "Blocked: target process PID $($proc.Id) ('$NormalizedTarget') has no closable main window or declined CloseMainWindow. Refusing to force-kill; original package preserved."
         }
-        if (-not $proc.HasExited -and -not $closeRequested) {
-            throw "Blocked: target process PID $($item.Pid) ('$NormalizedTarget') has no closable main window or declined CloseMainWindow. Refusing to force-kill; original package preserved."
-        }
-        $closedPids.Add($item.Pid)
+        $closedPids.Add($proc.Id)
     }
 
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    while ((Get-Date) -lt $deadline) {
-        $stillRunning = @()
-        foreach ($item in $scan.Matched) {
-            $item.Process.Refresh()
-            if (-not $item.Process.HasExited) { $stillRunning += $item.Pid }
-        }
-        if ($stillRunning.Count -eq 0) { break }
-        Start-Sleep -Milliseconds 150
+    foreach ($proc in $scan.Matched) {
+        $remaining = [Math]::Max(0, [int]($deadline - (Get-Date)).TotalMilliseconds)
+        [void]$proc.WaitForExit($remaining)
     }
-
-    $stuck = @()
-    foreach ($item in $scan.Matched) {
-        $item.Process.Refresh()
-        if (-not $item.Process.HasExited) { $stuck += $item.Pid }
-    }
+    $stuck = @($scan.Matched | Where-Object { -not $_.HasExited } | ForEach-Object Id)
     if ($stuck.Count -gt 0) {
         throw "Blocked: target process PID(s) [$($stuck -join ', ')] at '$NormalizedTarget' did not exit gracefully within ${TimeoutSeconds}s. Refusing to force-kill; original package preserved."
     }
@@ -239,7 +166,7 @@ function Request-GracefulExitForTarget([string]$NormalizedTarget, [int]$TimeoutS
         throw "Blocked: target '$NormalizedTarget' is still occupied or unverifiable after graceful close. Original package preserved."
     }
 
-    return [pscustomobject]@{ ClosedPids = @($closedPids); UntouchedOtherCount = $scan.OtherSameName.Count }
+    return [pscustomobject]@{ ClosedPids = @($closedPids); UntouchedOtherCount = $scan.OtherCount }
 }
 
 function Assert-TargetUnlocked([string]$NormalizedTarget, [int]$Retries = 1) {
@@ -270,43 +197,29 @@ function Test-IsolatedDesktopStartup([string]$ExePath, [string]$ParentDir, [stri
     $verifyHome = Join-Path $verifyRoot 'home'
     [void][System.IO.Directory]::CreateDirectory($verifyHome)
 
-    $prevHome = $env:SINGULARITY_HOME
-    $prevLog = $env:SINGULARITY_LOG
-    $prevRustLog = $env:RUST_LOG
-    $prevNoTray = $env:SINGULARITY_NO_TRAY
     $proc = $null
-    $procStartTicks = [int64]0
 
     try {
-        $env:SINGULARITY_HOME = $verifyHome
-        $env:SINGULARITY_NO_TRAY = '1'
-        # Do not inherit caller log filters (e.g. SINGULARITY_LOG=off / RUST_LOG=off) that could hide WARN/ERROR or [desktop-ready].
-        Remove-Item Env:SINGULARITY_LOG -ErrorAction SilentlyContinue
-        Remove-Item Env:RUST_LOG -ErrorAction SilentlyContinue
-
         $logPath = Join-Path $verifyHome 'logs\singularity.log'
-        $proc = Start-Process -FilePath $ExePath -PassThru
-        $procStartTicks = $proc.StartTime.ToUniversalTime().Ticks
+        $start = New-DesktopStartInfo $ExePath $verifyHome
+        $start.Environment['SINGULARITY_NO_TRAY'] = '1'
+        # Caller filters can hide WARN/ERROR and the startup marker.
+        [void]$start.Environment.Remove('SINGULARITY_LOG')
+        [void]$start.Environment.Remove('RUST_LOG')
+        $proc = [System.Diagnostics.Process]::Start($start)
 
-        $deadline = (Get-Date).AddSeconds($ReadySeconds)
-        $ready = $false
-        while ((Get-Date) -lt $deadline) {
-            $proc.Refresh()
+        if (-not (Wait-DesktopReady $proc $logPath $ReadySeconds)) {
             if ($proc.HasExited) {
                 throw "Verification launch exited early with code $($proc.ExitCode)."
             }
-            if ((Test-Path -LiteralPath $logPath -PathType Leaf) -and (Select-String -LiteralPath $logPath -SimpleMatch '[desktop-ready]' -Quiet)) {
-                $ready = $true
-                break
-            }
-            Start-Sleep -Milliseconds 150
-        }
-        if (-not $ready) {
             throw "Verification launch timed out waiting for [desktop-ready] in '$logPath'."
         }
 
         try {
-            $children = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $($proc.Id)" -ErrorAction Stop)
+            # ParentProcessId can outlive its owner. Keep ambiguous timestamps, including WMI rounding.
+            $earliest = $proc.StartTime.AddMilliseconds(-1)
+            $children = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $($proc.Id)" -ErrorAction Stop |
+                Where-Object { $null -eq $_.CreationDate -or $_.CreationDate -ge $earliest })
         } catch {
             throw "Verification launch failed: unable to query child processes for PID $($proc.Id): $_"
         }
@@ -316,31 +229,13 @@ function Test-IsolatedDesktopStartup([string]$ExePath, [string]$ParentDir, [stri
             throw "Verification launch spawned unexpected child process(es): $childNames"
         }
 
-        $closedSent = $false
-        $handleDeadline = (Get-Date).AddSeconds([Math]::Min(3, $GracefulSeconds))
-        while ((Get-Date) -lt $handleDeadline -and -not $proc.HasExited) {
-            $proc.Refresh()
-            if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
-                $closedSent = $proc.CloseMainWindow()
-                break
-            }
-            Start-Sleep -Milliseconds 100
-        }
-        if (-not $proc.HasExited -and -not $closedSent) {
+        if (-not (Request-WindowClose $proc ([Math]::Min(3, $GracefulSeconds))) -and -not $proc.HasExited) {
             throw "Verification launch did not expose a closable main window for graceful exit."
         }
 
-        $exitDeadline = (Get-Date).AddSeconds($GracefulSeconds)
-        while ((Get-Date) -lt $exitDeadline) {
-            $proc.Refresh()
-            if ($proc.HasExited) { break }
-            Start-Sleep -Milliseconds 100
-        }
-        $proc.Refresh()
-        if (-not $proc.HasExited) {
+        if (-not $proc.WaitForExit($GracefulSeconds * 1000)) {
             throw "Verification launch did not exit gracefully within ${GracefulSeconds}s."
         }
-        $proc.WaitForExit()
         $exitCode = $proc.ExitCode
         if ($exitCode -ne 0) {
             throw "Verification launch exited with non-zero code $exitCode."
@@ -370,22 +265,16 @@ function Test-IsolatedDesktopStartup([string]$ExePath, [string]$ParentDir, [stri
     } finally {
         if ($null -ne $proc) {
             try {
-                $proc.Refresh()
                 if (-not $proc.HasExited) {
-                    $live = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue
-                    if ($live -and ($live.StartTime.ToUniversalTime().Ticks -eq $procStartTicks)) {
-                        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-                        Wait-Process -Id $proc.Id -Timeout 5 -ErrorAction SilentlyContinue
-                    }
+                    $proc.Kill()
+                    [void]$proc.WaitForExit(5000)
                 }
             } catch {
                 Write-Warning "Failed to clean up verification process: $_"
+            } finally {
+                $proc.Dispose()
             }
         }
-        if ($null -eq $prevHome) { Remove-Item Env:SINGULARITY_HOME -ErrorAction SilentlyContinue } else { $env:SINGULARITY_HOME = $prevHome }
-        if ($null -eq $prevLog) { Remove-Item Env:SINGULARITY_LOG -ErrorAction SilentlyContinue } else { $env:SINGULARITY_LOG = $prevLog }
-        if ($null -eq $prevRustLog) { Remove-Item Env:RUST_LOG -ErrorAction SilentlyContinue } else { $env:RUST_LOG = $prevRustLog }
-        if ($null -eq $prevNoTray) { Remove-Item Env:SINGULARITY_NO_TRAY -ErrorAction SilentlyContinue } else { $env:SINGULARITY_NO_TRAY = $prevNoTray }
         Remove-DirWithRetry $verifyRoot
     }
 }
@@ -508,7 +397,7 @@ $resolvedSource = if ($SourcePath) {
     }
     $normSrc
 } else {
-    Build-DesktopArtifact $BuildProfile
+    Build-DesktopArtifact $repoRoot $BuildProfile
 }
 
 if (Test-PathsEqual $resolvedSource $normalizedTarget) {
@@ -529,65 +418,41 @@ $originalHash = if ($hadOriginal) { Get-Sha256 $normalizedTarget } else { '' }
 $targetHash = ''
 $verify = $null
 
-if ($hadOriginal) {
-    $replaced = $false
-    try {
-        Copy-Item -LiteralPath $resolvedSource -Destination $stagePath -Force -ErrorAction Stop
-        $stagedHash = Get-Sha256 $stagePath
-        if ($stagedHash -cne $sourceHash) {
-            throw "Staged hash mismatch (expected $sourceHash, got $stagedHash)."
-        }
+$installed = $false
+try {
+    Copy-Item -LiteralPath $resolvedSource -Destination $stagePath -Force -ErrorAction Stop
+    $stagedHash = Get-Sha256 $stagePath
+    if ($stagedHash -cne $sourceHash) {
+        throw "Staged hash mismatch (expected $sourceHash, got $stagedHash)."
+    }
 
-        # Atomic same-directory replacement eliminates any absent-target gap between removing old and moving new.
+    if ($hadOriginal) {
+        # Atomic same-directory replacement keeps the target continuously available.
         [System.IO.File]::Replace($stagePath, $normalizedTarget, $backupPath, $true)
-        $replaced = $true
-
-        $targetHash = Get-Sha256 $normalizedTarget
-        if ($targetHash -cne $sourceHash) {
-            throw "Target hash mismatch after replace (expected $sourceHash, got $targetHash)."
-        }
-
-        $verify = Test-IsolatedDesktopStartup $normalizedTarget $verifyParent $runId $ReadyTimeoutSeconds $GracefulTimeoutSeconds
-    } catch {
-        $err = $_
-        if ($replaced) {
-            Restore-VerifiedBackup $normalizedTarget $backupPath $rollbackFailedPath $originalHash
-        }
-        if (Test-Path -LiteralPath $stagePath -PathType Leaf) {
-            Remove-Item -LiteralPath $stagePath -Force -ErrorAction SilentlyContinue
-        }
-        throw $err
-    }
-} else {
-    $installed = $false
-    try {
-        Copy-Item -LiteralPath $resolvedSource -Destination $stagePath -Force -ErrorAction Stop
-        $stagedHash = Get-Sha256 $stagePath
-        if ($stagedHash -cne $sourceHash) {
-            throw "Staged hash mismatch (expected $sourceHash, got $stagedHash)."
-        }
-
+    } else {
         [System.IO.File]::Move($stagePath, $normalizedTarget)
-        $installed = $true
-
-        $targetHash = Get-Sha256 $normalizedTarget
-        if ($targetHash -cne $sourceHash) {
-            throw "Target hash mismatch after first install (expected $sourceHash, got $targetHash)."
-        }
-
-        $verify = Test-IsolatedDesktopStartup $normalizedTarget $verifyParent $runId $ReadyTimeoutSeconds $GracefulTimeoutSeconds
-    } catch {
-        $err = $_
-        if ($installed) {
-            if (-not (Remove-FileWithRetry $normalizedTarget)) {
-                Write-Warning "First-install cleanup could not remove unverified file at '$normalizedTarget'."
-            }
-        }
-        if (Test-Path -LiteralPath $stagePath -PathType Leaf) {
-            Remove-Item -LiteralPath $stagePath -Force -ErrorAction SilentlyContinue
-        }
-        throw $err
     }
+    $installed = $true
+
+    $targetHash = Get-Sha256 $normalizedTarget
+    if ($targetHash -cne $sourceHash) {
+        $operation = if ($hadOriginal) { 'replace' } else { 'first install' }
+        throw "Target hash mismatch after $operation (expected $sourceHash, got $targetHash)."
+    }
+    $verify = Test-IsolatedDesktopStartup $normalizedTarget $verifyParent $runId $ReadyTimeoutSeconds $GracefulTimeoutSeconds
+} catch {
+    $err = $_
+    if ($installed) {
+        if ($hadOriginal) {
+            Restore-VerifiedBackup $normalizedTarget $backupPath $rollbackFailedPath $originalHash
+        } elseif (-not (Remove-FileWithRetry $normalizedTarget)) {
+            Write-Warning "First-install cleanup could not remove unverified file at '$normalizedTarget'."
+        }
+    }
+    if (Test-Path -LiteralPath $stagePath -PathType Leaf) {
+        Remove-Item -LiteralPath $stagePath -Force -ErrorAction SilentlyContinue
+    }
+    throw $err
 }
 
 # Verification succeeded: rollback scope is closed; never delete or roll back the verified target below.

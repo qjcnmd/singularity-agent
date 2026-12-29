@@ -1,4 +1,4 @@
-use protocol::{ContextGroup, SessionPhase, ToolStatus, TurnStatus, Workspace};
+use protocol::{ContextGroup, ToolStatus, Workspace};
 
 use crate::state::workspace::path_base_name;
 
@@ -32,34 +32,23 @@ pub fn tool_status_text(status: ToolStatus) -> &'static str {
     }
 }
 
-pub fn phase_text(phase: SessionPhase) -> &'static str {
-    match phase {
-        SessionPhase::Idle => "就绪",
-        SessionPhase::Running => "正在运行",
-        SessionPhase::Compacting => "正在压缩上下文",
-        SessionPhase::Stopping => "正在停止",
-    }
-}
-
-pub fn turn_status_text(status: TurnStatus) -> &'static str {
-    match status {
-        TurnStatus::Running => "正在运行",
-        TurnStatus::Completed => "任务已完成",
-        TurnStatus::Failed => "任务失败",
-        TurnStatus::Stopped => "已停止",
-        TurnStatus::Interrupted => "任务异常中断",
-    }
-}
-
 pub const COMPACTION_RUNNING: &str = "正在压缩上下文…";
 pub const COMPACTION_COMPLETED: &str = "上下文已压缩";
 pub const COMPACTION_FAILED: &str = "上下文压缩失败";
 pub const COMPACTION_UNFINISHED: &str = "压缩未完成";
 pub const COMPACTION_UNCHANGED: &str = "当前内容不足，无需压缩";
 
-pub const SESSION_READY_LABEL: &str = "就绪";
 pub const SESSION_FAILED_LABEL: &str = "执行失败";
 pub const UNKNOWN_ERROR_MESSAGE: &str = "发生了未知错误。";
+
+pub(super) fn display_error(message: String) -> String {
+    if message.is_empty() {
+        UNKNOWN_ERROR_MESSAGE.to_owned()
+    } else {
+        message
+    }
+}
+
 pub const READ_MODELS_ERROR_MESSAGE: &str = "读取模型配置失败。";
 pub const SELECT_WORKSPACE_FIRST: &str = "请先选择项目";
 pub const BOOTSTRAP_FAILED: &str = "项目读取失败";

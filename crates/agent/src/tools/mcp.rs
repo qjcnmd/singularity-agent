@@ -4,10 +4,10 @@ use std::sync::Arc;
 use mcp::McpTool;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio_util::sync::CancellationToken;
 
+use super::output::BoundedJsonWriter;
 use super::registry::OutputBudget;
-use super::{ToolExecution, error_result};
+use super::{ToolContext, ToolExecution, error_result};
 use crate::image::InputImage;
 use protocol::BuiltinToolName;
 
@@ -169,59 +169,14 @@ fn compact_schema_value(value: &mut Value, strip_metadata: bool, strip_descripti
     }
 }
 
-struct BoundedJsonWriter {
-    buf: Vec<u8>,
-    len: usize,
-    limit: usize,
-    overflowed: bool,
-}
-
-impl std::io::Write for BoundedJsonWriter {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let next = self.len.saturating_add(data.len());
-        if next > self.limit {
-            self.len = next;
-            self.overflowed = true;
-            self.buf.clear();
-            return Err(std::io::Error::other("schema byte limit exceeded"));
-        }
-        self.len = next;
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl BoundedJsonWriter {
-    fn encode_if_fits(&mut self, value: &impl serde::Serialize) -> Result<String, usize> {
-        self.buf.clear();
-        self.len = 0;
-        self.overflowed = false;
-        match serde_json::to_writer(&mut *self, value) {
-            Ok(()) if !self.overflowed => {
-                Ok(String::from_utf8(std::mem::take(&mut self.buf)).expect("serde_json emits valid UTF-8"))
-            }
-            _ => Err(self.len),
-        }
-    }
-}
-
 fn serialize_bounded_schema(schema: &Map<String, Value>) -> String {
-    let mut writer = BoundedJsonWriter {
-        buf: Vec::with_capacity(MAX_MCP_SCHEMA_BYTES.min(1024)),
-        len: 0,
-        limit: MAX_MCP_SCHEMA_BYTES,
-        overflowed: false,
-    };
-    if let Ok(s) = writer.encode_if_fits(schema) {
+    let mut writer = BoundedJsonWriter::new(MAX_MCP_SCHEMA_BYTES);
+    if let Some(s) = writer.encode_if_fits(schema) {
         return s;
     }
     let mut val = Value::Object(schema.clone());
     compact_schema_value(&mut val, true, false);
-    if let Ok(s) = writer.encode_if_fits(&val) {
+    if let Some(s) = writer.encode_if_fits(&val) {
         return s;
     }
     compact_schema_value(&mut val, false, true);
@@ -298,14 +253,14 @@ pub(crate) fn execute_schema(
 pub(super) async fn execute(
     tool: McpTool,
     args: Map<String, Value>,
-    output_directory: std::path::PathBuf,
-    output_budget: OutputBudget,
-    signal: &CancellationToken,
+    ToolContext {
+        output_directory, output_budget, signal, ..
+    }: ToolContext,
 ) -> ToolExecution {
     if signal.is_cancelled() {
         return error_result(super::ABORTED_MESSAGE);
     }
-    let result = tool.call(args, signal).await;
+    let result = tool.call(args, &signal).await;
     tokio::task::spawn_blocking(move || {
         let mut execution = match result {
             Ok(result) => {

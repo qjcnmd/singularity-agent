@@ -32,7 +32,7 @@ pub(super) fn history<S: 'static>(
     let mut history = col().w_full().min_w(0.0).px(16.0).pt(12.0).pb(20.0).gap(10.0).selection_group(true);
     let mut agent_error =
         session.subagents.iter().find(|a| a.agent_id == agent_id).and_then(|a| a.error.as_deref());
-    match &detail.history {
+    match detail.history() {
         Some(Err(err)) => history = history.child(error(&err.message)),
         Some(Ok(record)) => {
             let cb: ConvCb<S> = Rc::new(move |s, a| action(s, FilePanelAction::Subagent(a)));
@@ -43,7 +43,7 @@ pub(super) fn history<S: 'static>(
                 windowed: false,
                 session_id: &record.summary.thread_id,
                 cwd: &record.summary.cwd,
-                user_home: store.backend.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref()),
+                user_home: store.backend.sync.user_home(),
                 tasks: &[],
                 annotations: &[],
                 can_edit: false,
@@ -52,7 +52,7 @@ pub(super) fn history<S: 'static>(
                 session_images: None,
                 cb: &cb,
                 inline_lens: None,
-                timeline: &detail.timeline,
+                timeline: detail.timeline(),
                 revision: detail.revision,
             };
             history = all_rows(history, &ctx);

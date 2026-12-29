@@ -1,9 +1,11 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
-use protocol::{ChangedFile, SessionFileDiffResult, ThreadSummary};
+use protocol::{ChangedFile, SessionFileDiffResult, SessionPhase, TextDocument, ThreadSummary};
 
+use crate::bridge::Bridge;
 use crate::state::copy::{CHANGED_FILES_TAB_TITLE, NEW_TASK_TITLE};
+use crate::state::pending::ReadStatus;
 
 const MAX_DIFF_CACHE_ENTRIES: usize = 80;
 const MAX_DIFF_CACHE_BYTES: usize = 4 * 1024 * 1024;
@@ -28,6 +30,12 @@ pub fn workspace_doc_key(cwd: &str, path: &str) -> (String, String) {
     (workspace_key(cwd), normalize_path(path))
 }
 
+pub(crate) struct SkillDetail {
+    pub(crate) workspace: String,
+    pub(crate) path: String,
+    pub(crate) name: String,
+}
+
 fn strip_path_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     if prefix.is_empty() {
         return None;
@@ -35,74 +43,47 @@ fn strip_path_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     #[cfg(not(windows))]
     {
         let rest = path.strip_prefix(prefix)?;
-        if rest.is_empty() || rest.starts_with('/') {
-            Some(rest)
-        } else {
-            None
-        }
+        (rest.is_empty() || rest.starts_with('/')).then_some(rest)
     }
     #[cfg(windows)]
     {
-        let mut pos = 0usize;
-        let mut first = true;
-        for pref_seg in prefix.split('/') {
-            if !first {
-                if !path.get(pos..)?.starts_with('/') {
-                    return None;
-                }
-                pos += 1;
+        let mut rest = path;
+        for (index, segment) in prefix.split('/').enumerate() {
+            if index > 0 {
+                rest = rest.strip_prefix('/')?;
             }
-            first = false;
-            let rem = path.get(pos..)?;
-            let seg_len = rem.find('/').unwrap_or(rem.len());
-            let path_seg = rem.get(..seg_len)?;
-            if path_seg.to_lowercase() != pref_seg.to_lowercase() {
+            let (actual, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            if !actual.eq_ignore_ascii_case(segment) && actual.to_lowercase() != segment.to_lowercase() {
                 return None;
             }
-            pos += seg_len;
+            rest = tail;
         }
-        let rest = path.get(pos..)?;
-        if rest.is_empty() || rest.starts_with('/') {
-            Some(rest)
-        } else {
-            None
-        }
+        Some(rest)
     }
 }
 
 pub fn workspace_relative_path(path: &str, cwd: &str) -> Option<String> {
-    let root = normalize_path(cwd).trim_end_matches('/').to_owned();
-    let mut normalized = normalize_path(path).trim().to_owned();
-    while let Some(rest) = normalized.strip_prefix("./") {
-        normalized = rest.to_owned();
-    }
-    if normalized.is_empty() || normalized == "~" || normalized.starts_with("~/") {
+    let normalized = normalize_path(path);
+    let mut path = normalized.trim().trim_start_matches("./");
+    if path == "~" || path.starts_with("~/") {
         return None;
     }
-    let is_abs = has_windows_drive_prefix(&normalized) || normalized.starts_with('/');
-    if is_abs {
-        let rest = strip_path_prefix(&normalized, &root)?;
-        normalized = rest.strip_prefix('/')?.to_owned();
+    if has_windows_drive_prefix(path) || path.starts_with('/') {
+        let root = normalize_path(cwd);
+        path = strip_path_prefix(path, root.trim_end_matches('/'))?.strip_prefix('/')?;
     }
-    if normalized.is_empty()
-        || normalized == ".."
-        || normalized.starts_with("../")
-        || normalized.contains("/../")
-        || normalized.ends_with("/..")
-    {
+    if path.is_empty() || path.split('/').any(|part| part == "..") {
         return None;
     }
-    Some(normalized)
+    Some(path.to_owned())
 }
 
 pub fn path_base_name(path: &str) -> String {
-    let normalized = normalize_path(path);
-    let trimmed = normalized.trim_end_matches('/');
-    match trimmed.rsplit_once('/') {
-        Some((_, base)) if !base.is_empty() => base.to_owned(),
-        _ if !trimmed.is_empty() => trimmed.to_owned(),
-        _ => path.to_owned(),
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return path.to_owned();
     }
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).to_owned()
 }
 
 pub fn split_path_name_dir(path: &str) -> (String, String) {
@@ -127,15 +108,15 @@ pub fn path_extension(path: &str) -> String {
 
 pub fn display_path(path: &str, cwd: &str, user_home: Option<&str>) -> String {
     let normalized = normalize_path(path);
-    let root = normalize_path(cwd).trim_end_matches('/').to_owned();
-    if let Some(rest) = strip_path_prefix(&normalized, &root)
+    let root = normalize_path(cwd);
+    if let Some(rest) = strip_path_prefix(&normalized, root.trim_end_matches('/'))
         && let Some(rel) = rest.strip_prefix('/')
     {
         return rel.to_owned();
     }
     if let Some(home_raw) = user_home {
-        let home = normalize_path(home_raw).trim_end_matches('/').to_owned();
-        if let Some(rest) = strip_path_prefix(&normalized, &home) {
+        let home = normalize_path(home_raw);
+        if let Some(rest) = strip_path_prefix(&normalized, home.trim_end_matches('/')) {
             return if rest.is_empty() {
                 "~".to_owned()
             } else {
@@ -214,28 +195,24 @@ fn is_bare_file_with_line(s: &str) -> bool {
     if ext.is_empty() || ext.len() > 10 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
         return false;
     }
-    let nums: Vec<&str> = parts.collect();
-    (1..=2).contains(&nums.len())
-        && nums.iter().all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    parts.next().is_some_and(is_line_number)
+        && parts.next().is_none_or(is_line_number)
+        && parts.next().is_none()
+}
+
+fn is_line_number(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn strip_query_hash_and_line(value: &str) -> String {
-    let without_qh = value.split(['?', '#']).next().unwrap_or("");
-    let normalized = normalize_path(without_qh);
-    let mut parts: Vec<&str> = normalized.split(':').collect();
-    let mut stripped = 0;
-    while stripped < 2 && parts.len() > 1 {
-        if let Some(last) = parts.last()
-            && !last.is_empty()
-            && last.chars().all(|c| c.is_ascii_digit())
-        {
-            parts.pop();
-            stripped += 1;
-        } else {
+    let mut path = value.split(['?', '#']).next().unwrap_or("");
+    for _ in 0..2 {
+        let Some((prefix, _)) = path.rsplit_once(':').filter(|(_, n)| is_line_number(n)) else {
             break;
-        }
+        };
+        path = prefix;
     }
-    parts.join(":")
+    normalize_path(path)
 }
 
 fn local_file_target(path: String) -> MarkdownLinkTarget {
@@ -305,11 +282,22 @@ impl FileTab {
         }
     }
 
-    pub fn belongs_to_workspace(&self, key: &str) -> bool {
+    pub(crate) fn document_key(&self) -> Option<(String, String)> {
         match self {
-            Self::File { cwd, .. } | Self::Changes { cwd, .. } => workspace_key(cwd) == key,
-            Self::Subagent { .. } => false,
+            Self::File { cwd, path, .. } => Some(workspace_doc_key(cwd, path)),
+            Self::Changes { .. } | Self::Subagent { .. } => None,
         }
+    }
+
+    pub(crate) fn cwd(&self) -> Option<&str> {
+        match self {
+            Self::File { cwd, .. } | Self::Changes { cwd, .. } => Some(cwd),
+            Self::Subagent { .. } => None,
+        }
+    }
+
+    pub fn belongs_to_workspace(&self, key: &str) -> bool {
+        self.cwd().is_some_and(|cwd| workspace_key(cwd) == key)
     }
 
     pub fn is_changes(&self) -> bool {
@@ -374,19 +362,27 @@ impl FileTabState {
         self.retain_where(|tab| !matches!(tab, FileTab::Changes { cwd, .. } if workspace_key(cwd) == key))
     }
 
-    pub fn retain_existing_workspaces(&mut self, existing: &BTreeSet<String>) -> bool {
-        if !self.tabs.iter().any(FileTab::is_changes) {
-            return false;
-        }
+    pub(super) fn retain_existing_workspaces(&mut self, bootstrap: &protocol::AppBootstrap) {
         self.retain_where(|tab| match tab {
-            FileTab::Changes { cwd, .. } => existing.contains(&workspace_key(cwd)),
+            FileTab::Changes { cwd, .. } => bootstrap.sessions_by_workspace.contains_key(&workspace_key(cwd)),
             FileTab::File { .. } | FileTab::Subagent { .. } => true,
-        })
+        });
     }
 
     pub fn active_tab(&self) -> Option<&FileTab> {
-        let active = self.active_id.as_deref()?;
-        self.tabs.iter().find(|tab| tab.id() == active)
+        self.tab(self.active_id.as_deref()?)
+    }
+
+    pub(crate) fn active_changes_cwd(&self) -> Option<&str> {
+        self.active_tab().filter(|tab| tab.is_changes())?.cwd()
+    }
+
+    pub(crate) fn tab(&self, id: &str) -> Option<&FileTab> {
+        self.tabs.iter().find(|tab| tab.id() == id)
+    }
+
+    pub(super) fn has_document(&self, key: &(String, String)) -> bool {
+        self.tabs.iter().filter_map(FileTab::document_key).any(|other| &other == key)
     }
 
     pub fn active_tab_mut(&mut self) -> Option<&mut FileTab> {
@@ -409,29 +405,64 @@ impl FileTabState {
     }
 
     fn retain_where(&mut self, keep: impl Fn(&FileTab) -> bool) -> bool {
-        let previous_active = self.active_id.clone();
-        let previous_index =
-            previous_active.as_deref().and_then(|id| self.tabs.iter().position(|tab| tab.id() == id));
         let original_len = self.tabs.len();
-        let fallback_id = previous_index.and_then(|idx| {
-            self.tabs
-                .get(idx + 1..)
-                .and_then(|tail| tail.iter().find(|tab| keep(tab)))
-                .or_else(|| self.tabs.get(..idx).and_then(|head| head.iter().rev().find(|tab| keep(tab))))
-                .map(|tab| tab.id().to_owned())
+        let mut kept = 0;
+        let mut active_index = None;
+        self.tabs.retain(|tab| {
+            if self.active_id.as_deref() == Some(tab.id()) {
+                active_index = Some(kept);
+            }
+            let retain = keep(tab);
+            kept += usize::from(retain);
+            retain
         });
-        self.tabs.retain(|tab| keep(tab));
-        if self.tabs.len() == original_len {
+        if kept == original_len {
             return false;
         }
-        if let Some(active) = previous_active
-            && self.tabs.iter().any(|tab| tab.id() == active)
-        {
-            return true;
-        }
-        self.active_id = fallback_id;
+        // A removed tab leaves its slot to the next survivor, or the last tab on its left.
+        self.active_id = active_index
+            .and_then(|index| self.tabs.get(index).or_else(|| self.tabs.last()))
+            .map(|tab| tab.id().to_owned());
         true
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChangesVersion {
+    phase: SessionPhase,
+    facts: usize,
+    completed_mutations: usize,
+    background_tasks: usize,
+    finished_agents: usize,
+}
+
+impl super::AppStore {
+    pub(crate) fn update_changes_version(&mut self, key: String) -> bool {
+        let session = self.backend.sync.session.as_ref();
+        let local = session.filter(|s| workspace_key(&s.summary.cwd) == key);
+        let version = ChangesVersion {
+            phase: local.map_or(SessionPhase::Idle, |s| s.runtime.phase),
+            facts: local.map_or(0, |s| s.facts.len()),
+            completed_mutations: local.map_or(0, |_| self.timeline_summary().completed_mutations),
+            background_tasks: self.active_background_tasks().len(),
+            finished_agents: session
+                .map_or(0, |s| s.subagents.iter().filter(|a| !a.state.is_active()).count()),
+        };
+        self.backend.workspace_changes.versions.insert(key, version) != Some(version)
+    }
+
+    pub(crate) fn document_and_error(&self, cwd: &str, path: &str) -> (Option<&TextDocument>, Option<&str>) {
+        let key = workspace_doc_key(cwd, path);
+        let error = self.pending.file_reads.get(&key).and_then(ReadStatus::error);
+        (self.backend.open_documents.get(&key), error)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiffRequest {
+    Automatic,
+    Explicit,
+    Refresh,
 }
 
 #[derive(Debug)]
@@ -440,14 +471,33 @@ struct CachedDiff {
     last_access: Cell<u64>,
 }
 
+#[derive(Debug)]
+struct ChangedFiles {
+    files: Vec<ChangedFile>,
+    // Even a single visible match can require searching thousands of paths on every frame.
+    last_query: RefCell<Option<(String, Vec<usize>)>>,
+}
+
+impl ChangedFiles {
+    fn candidates(&self, query: &str) -> Vec<&str> {
+        let mut cache = self.last_query.borrow_mut();
+        cache.take_if(|(previous, _)| previous != query);
+        let (_, indices) = cache.get_or_insert_with(|| {
+            let paths = self.files.iter().map(|file| file.path.as_str());
+            (query.to_owned(), super::drafts::filter_file_candidates(paths, query))
+        });
+        indices.iter().map(|&i| self.files[i].path.as_str()).collect()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct WorkspaceChangesCache {
     next_seq: u64,
+    versions: BTreeMap<String, ChangesVersion>,
     pending_files: BTreeMap<String, u64>,
-    latest_files: BTreeMap<String, Vec<ChangedFile>>,
+    latest_files: BTreeMap<String, ChangedFiles>,
     expanded: BTreeMap<String, BTreeSet<String>>,
-    pending_diffs: BTreeMap<DiffKey, u64>,
-    diff_errors: BTreeMap<DiffKey, String>,
+    diff_reads: BTreeMap<DiffKey, ReadStatus>,
     diffs: BTreeMap<DiffKey, CachedDiff>,
     access_seq: Cell<u64>,
 }
@@ -462,10 +512,10 @@ impl WorkspaceChangesCache {
     pub fn clear(&mut self, workspace_root: Option<&str>) {
         match workspace_root {
             None => {
+                self.versions.clear();
                 self.pending_files.clear();
                 self.latest_files.clear();
-                self.pending_diffs.clear();
-                self.diff_errors.clear();
+                self.diff_reads.clear();
                 self.diffs.clear();
             }
             Some(root) => {
@@ -479,12 +529,13 @@ impl WorkspaceChangesCache {
 
     pub fn remove_workspace(&mut self, root: &str) {
         self.clear(Some(root));
-        self.expanded.remove(&workspace_key(root));
+        let key = workspace_key(root);
+        self.versions.remove(&key);
+        self.expanded.remove(&key);
     }
 
     fn invalidate_diffs(&mut self, ws: &str, keep_expanded: bool) {
-        self.pending_diffs.retain(|(w, _), _| w != ws);
-        self.diff_errors.retain(|(w, _), _| w != ws);
+        self.diff_reads.retain(|(w, _), _| w != ws);
         let expanded = self.expanded.get(ws);
         self.diffs.retain(|(w, path), _| {
             w != ws || (keep_expanded && expanded.is_some_and(|paths| paths.contains(path)))
@@ -512,7 +563,7 @@ impl WorkspaceChangesCache {
         self.pending_files.remove(&key);
         // A failure must not trigger another scan from the same bridge event.
         let Some(files) = files else { return false };
-        self.latest_files.insert(key, files);
+        self.latest_files.insert(key, ChangedFiles { files, last_query: RefCell::default() });
         true
     }
 
@@ -533,14 +584,44 @@ impl WorkspaceChangesCache {
         }
     }
 
-    pub fn request_diff(&mut self, root: &str, path: &str, refresh: bool) -> Option<u64> {
+    pub(crate) fn load_files(&mut self, bridge: &Bridge, root: &str, refresh: bool) {
+        let Some(seq) = self.request_files(root, refresh) else {
+            return;
+        };
+        bridge.changed_files(root.to_owned(), seq);
+        if let Some(paths) = self.expanded_paths(root).cloned() {
+            let mode = if refresh {
+                DiffRequest::Refresh
+            } else {
+                DiffRequest::Automatic
+            };
+            for path in paths {
+                self.load_diff(bridge, root, &path, mode);
+            }
+        }
+    }
+
+    pub(crate) fn load_diff(&mut self, bridge: &Bridge, root: &str, path: &str, mode: DiffRequest) {
+        if let Some(seq) = self.request_diff(root, path, mode) {
+            bridge.file_diff(root.to_owned(), path.to_owned(), seq);
+        }
+    }
+
+    fn request_diff(&mut self, root: &str, path: &str, mode: DiffRequest) -> Option<u64> {
         let key = workspace_doc_key(root, path);
-        if !refresh && (self.pending_diffs.contains_key(&key) || self.diffs.contains_key(&key)) {
-            return None;
+        if mode != DiffRequest::Refresh {
+            // Automatic scans and failed diff reads must not keep retriggering each other.
+            let blocked = match self.diff_reads.get(&key) {
+                None => false,
+                Some(ReadStatus::Loading(_)) => true,
+                Some(ReadStatus::Failed(_)) => mode == DiffRequest::Automatic,
+            };
+            if blocked || self.diffs.contains_key(&key) {
+                return None;
+            }
         }
         let seq = self.begin_request();
-        self.diff_errors.remove(&key);
-        self.pending_diffs.insert(key, seq);
+        self.diff_reads.insert(key, ReadStatus::Loading(seq));
         Some(seq)
     }
 
@@ -552,19 +633,19 @@ impl WorkspaceChangesCache {
         result: Result<SessionFileDiffResult, String>,
     ) -> bool {
         let key = workspace_doc_key(root, path);
-        if self.pending_diffs.get(&key) != Some(&seq) {
+        if self.diff_reads.get(&key) != Some(&ReadStatus::Loading(seq)) {
             return false;
         }
-        self.pending_diffs.remove(&key);
         match result {
             Ok(diff) => {
+                self.diff_reads.remove(&key);
                 let last_access = Cell::new(self.next_access());
                 self.diffs.insert(key, CachedDiff { result: diff, last_access });
                 self.evict_diffs_to_budget(MAX_DIFF_CACHE_BYTES, true);
             }
             Err(message) => {
                 self.diffs.remove(&key);
-                self.diff_errors.insert(key, message);
+                self.diff_reads.insert(key, ReadStatus::Failed(message));
             }
         }
         true
@@ -574,8 +655,7 @@ impl WorkspaceChangesCache {
         let active = visible_ws.or(active_ws).map(workspace_key);
         let keep = |ws: &String| Some(ws) == active.as_ref();
         self.expanded.retain(|ws, _| keep(ws));
-        self.pending_diffs.retain(|(ws, _), _| keep(ws));
-        self.diff_errors.retain(|(ws, _), _| keep(ws));
+        self.diff_reads.retain(|(ws, _), _| keep(ws));
         self.diffs.retain(|(ws, _), _| keep(ws));
         let budget = if aggressive {
             TRIM_DIFF_CACHE_BYTES_WARNING
@@ -615,11 +695,18 @@ impl WorkspaceChangesCache {
     }
 
     pub fn latest_changed_files(&self, workspace_root: &str) -> Option<&[ChangedFile]> {
-        self.latest_files.get(&workspace_key(workspace_root)).map(Vec::as_slice)
+        self.latest_files.get(&workspace_key(workspace_root)).map(|list| list.files.as_slice())
+    }
+
+    pub(crate) fn file_candidates(&self, root: &str, query: &str) -> Vec<&str> {
+        self.latest_files
+            .get(&workspace_key(root))
+            .map(|list| list.candidates(query))
+            .unwrap_or_default()
     }
 
     pub fn diff_error(&self, root: &str, path: &str) -> Option<&str> {
-        self.diff_errors.get(&workspace_doc_key(root, path)).map(String::as_str)
+        self.diff_reads.get(&workspace_doc_key(root, path))?.error()
     }
 
     pub fn cached_diff(&self, root: &str, path: &str) -> Option<&SessionFileDiffResult> {

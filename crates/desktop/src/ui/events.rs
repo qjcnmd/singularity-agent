@@ -43,7 +43,7 @@ pub fn setup(app: &mut DesktopApp, wake: Waker) {
     }
     if app.pending_scene_settings_open {
         app.pending_scene_settings_open = false;
-        app.store.ui.settings_modal_open = true;
+        app.store.open_settings();
         app.settings.sync_from_store(&app.store);
     }
     if let Some(open) = app.pending_scene_rail_open.take() {
@@ -157,19 +157,10 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
         tx.focus("composer-input", false);
     }
     let now = Instant::now();
-    if let Some(form) = app.settings.provider_editor.as_mut()
-        && form.invalidate_discovery_if_changed(&mut app.store)
+    changed |= app.settings.invalidate_discovery_if_changed(&mut app.store);
+    if let Some(bridge) = &app.bridge
+        && app.store.poll_bridge(bridge, now)
     {
-        changed = true;
-    }
-    let bridge_changed = if let Some(bridge) = app.bridge.take() {
-        let c = app.store.poll_bridge(&bridge, now);
-        app.bridge = Some(bridge);
-        c
-    } else {
-        false
-    };
-    if bridge_changed {
         dispatch::sync_after_state_change(app);
         dispatch::ensure_data_loaded(app);
         changed = true;
@@ -205,34 +196,18 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
 
     let mut animating = false;
     if app.model_picker.is_visible() {
-        let sel = app.store.model_selection();
         let sky = app.store.backend.prefs.model_picker_style.resolve_sky(app.is_dark());
         let picker = &mut app.model_picker;
-        let catalog = app.store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
-        let cur = crate::state::models::selected_model(catalog, sel.as_ref());
-        let selected_row = model_picker::selected_model_row(catalog, sel.as_ref());
+        let current = app.store.selected_model();
+        let selected_row = model_picker::selected_model_row(app.store.model_catalog(), current.as_ref());
         if picker.open && std::mem::take(&mut picker.pending_scroll_selected) {
             let index = selected_row.map_or(0, |(index, _)| index);
             let key = format!("sg-option-{index}");
             tx.focus_when_shown_in(model_picker::LIST_KEY, &key, false);
             tx.scroll_center_in_instant(model_picker::LIST_KEY, key);
         }
-        let is_max = cur.as_ref().is_some_and(|c| {
-            let variants =
-                crate::state::models::sort_reasoning_variants(c.model.reasoning_variants.as_deref());
-            let selected_idx = c.effort.and_then(|e| variants.iter().position(|v| v == e)).unwrap_or(0);
-            if picker.open {
-                picker.effort.sync_target(variants.len(), selected_idx, rm);
-                picker.effort.sync_label(c.effort, rm);
-            }
-            picker.effort.is_max(variants.len(), selected_idx)
-        });
-        picker.sync_chosen(
-            cur.as_ref().map(|c| c.provider.provider_id.as_str()),
-            cur.as_ref().map(|c| c.model.model_id.as_str()),
-            selected_row.map(|(_, y)| y),
-            rm,
-        );
+        let is_max = picker.open && current.as_ref().is_some_and(|c| picker.sync_effort(c, false, rm));
+        picker.sync_chosen(current.as_ref(), selected_row.map(|(_, y)| y), rm);
         animating |= picker.tick(dt, sky, is_max, rm);
     }
 
@@ -315,15 +290,11 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
 
     let mcp_connecting = app.store.ui.settings_modal_open
         && app.settings.active_section == settings::SettingsSection::Mcp
-        && {
-            let ws_key = app.store.active_workspace().map(crate::state::workspace::workspace_key);
-            app.store
-                .backend
-                .mcp_servers
-                .get(&ws_key)
-                .or_else(|| app.store.backend.mcp_servers.get(&None))
-                .is_some_and(|list| list.iter().any(|s| s.connection == McpConnectionState::Connecting))
-        };
+        && app
+            .store
+            .visible_mcp_servers()
+            .iter()
+            .any(|s| s.connection == McpConnectionState::Connecting);
     if mcp_connecting {
         let due = app.settings.mcp_poll_next_at.get_or_insert(clock_sec + 1.0);
         if clock_sec >= *due {
@@ -401,10 +372,7 @@ pub fn on_key(app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             app.settings.protocol_picker_open = false;
             return true;
         }
-        if app.sidebar.rename.take().is_some()
-            || app.delete_dialog.take().is_some()
-            || app.remove_workspace_dialog.take().is_some()
-        {
+        if app.sidebar.rename.take().is_some() || app.removal_dialog.take().is_some() {
             return true;
         }
         if app.diagram_viewer.open {
@@ -481,28 +449,11 @@ pub fn on_window_event(app: &mut DesktopApp, ev: &WindowEvent, _tx: &mut Tx) -> 
 }
 
 fn trim_app_caches(app: &mut DesktopApp, aggressive: bool) {
-    let active_changes_cwd = (!app.store.backend.file_panel_hidden)
-        .then(|| app.store.backend.file_tabs.active_tab())
-        .flatten()
-        .and_then(|tab| match tab {
-            crate::state::workspace::FileTab::Changes { cwd, .. } => Some(cwd.clone()),
-            crate::state::workspace::FileTab::File { .. }
-            | crate::state::workspace::FileTab::Subagent { .. } => None,
-        });
-    app.store.trim_cold_caches(active_changes_cwd.as_deref(), aggressive);
-    let active_draft_hashes: std::collections::BTreeSet<u64> = app
-        .store
-        .input_draft()
-        .images
-        .iter()
-        .map(|img| super::image_content_hash(&img.data_url))
-        .collect();
-    let active_session = app.store.active_session_id().map(str::to_owned);
-    let active_lightbox = app.image_lightbox.as_ref().map(|lb| lb.key.clone());
+    app.store.trim_cold_caches(aggressive);
     app.images.trim_cold(
-        active_session.as_deref(),
-        &active_draft_hashes,
-        active_lightbox.as_ref(),
+        app.store.active_session_id(),
+        &app.store.input_draft().image_hashes(),
+        app.image_lightbox.as_ref().map(|lb| &lb.key),
         aggressive,
     );
     if app.is_window_minimized() {

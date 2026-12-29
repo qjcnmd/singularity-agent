@@ -80,19 +80,15 @@ async fn git_diff_and_rewind_invariants() {
     )));
 
     let mut client = BackendClient::spawn(&env.home).await;
-    client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 64000, 4096)
-        .await;
+    client.setup_local(&ws, &server.base_url).await;
     client.rpc_ok("workspace.add", json!({ "root": plain_ws })).await;
 
-    let s_plain = client.start_session(&plain_ws, "local", "demo", None, "plain turn", vec![], vec![]).await;
+    let s_plain = client.start_local(&plain_ws, "plain turn").await;
     client.wait_settled(&s_plain).await;
     let plain_changed = client.rpc_ok("session.changedFiles", json!({ "workspaceRoot": plain_ws })).await;
     assert_eq!(plain_changed.as_array().map(Vec::len), Some(0));
 
-    let s_git = client
-        .start_session(&ws, "local", "demo", None, "mutate tracked files", vec![], vec![])
-        .await;
+    let s_git = client.start_local(&ws, "mutate tracked files").await;
     client.wait_settled(&s_git).await;
 
     client

@@ -21,7 +21,7 @@ use crate::ui::dispatch::{
 };
 use crate::ui::header::HeaderAction;
 use crate::ui::right_rail::RightRailAction;
-use crate::ui::settings::{McpFormState, SettingsAction};
+use crate::ui::settings::{McpFormState, McpSave, SettingsAction};
 use crate::ui::sidebar::SidebarAction;
 
 struct TempQaDir(PathBuf);
@@ -299,6 +299,19 @@ fn control_actions_deduplicate_across_compact_entries_abort_and_question() {
     assert_eq!(aborted, 1, "abort must deduplicate while in flight");
     assert_eq!(answered, 1, "answer_question must deduplicate while in flight");
     assert!(!h.app.store.is_aborting_session(Some(&sid)));
+    let answer = PendingAction::AnswerQuestion {
+        session_id: sid.clone(),
+        item_id: "q-1".into(),
+    };
+    assert!(h.app.store.pending.action_errors.contains_key(&answer));
+    assert!(
+        h.app
+            .store
+            .begin_pending(PendingAction::StopBackgroundTask { session_id: sid, task_id: "q-1".into() })
+    );
+    assert!(h.app.store.pending.action_errors.contains_key(&answer));
+    assert!(h.app.store.begin_pending(answer.clone()));
+    assert!(!h.app.store.pending.action_errors.contains_key(&answer));
 }
 
 #[test]
@@ -559,13 +572,13 @@ fn discover_models_invalidates_on_edit_protocol_switch_and_modal_close() {
     handle_settings(&mut h.app, SettingsAction::OpenNewProvider);
     h.app.settings.provider_editor.as_mut().unwrap().base_url = rune::TextEdit::new("http://127.0.0.1:1/v1");
     handle_settings(&mut h.app, SettingsAction::DiscoverModels);
-    let seq1 = h.app.settings.provider_editor.as_ref().unwrap().discover_seq().unwrap();
-    assert!(h.app.settings.provider_editor.as_ref().unwrap().is_fetching());
+    let seq1 = h.app.store.pending.discovery.as_ref().unwrap().seq;
+    assert!(h.app.store.pending.discovery.is_some());
 
     h.app.settings.provider_editor.as_mut().unwrap().provider_id = rune::TextEdit::new("my-provider");
     sync_after_state_change(&mut h.app);
     assert!(
-        !h.app.settings.provider_editor.as_ref().unwrap().is_fetching(),
+        h.app.store.pending.discovery.is_none(),
         "editing provider_id must release fetching immediately"
     );
 
@@ -573,28 +586,28 @@ fn discover_models_invalidates_on_edit_protocol_switch_and_modal_close() {
         Duration::from_secs(3),
         |ev| matches!(ev, BridgeEvent::ModelsDiscovered { seq, .. } if *seq == seq1),
     );
-    assert!(!h.app.settings.provider_editor.as_ref().unwrap().is_fetching());
+    assert!(h.app.store.pending.discovery.is_none());
     assert_eq!(h.app.settings.provider_editor.as_ref().unwrap().failure, None);
 
     handle_settings(&mut h.app, SettingsAction::DiscoverModels);
-    let seq2 = h.app.settings.provider_editor.as_ref().unwrap().discover_seq().unwrap();
+    let seq2 = h.app.store.pending.discovery.as_ref().unwrap().seq;
     handle_settings(&mut h.app, SettingsAction::SetProviderProtocol(ProviderApiProtocol::Responses));
-    assert!(!h.app.settings.provider_editor.as_ref().unwrap().is_fetching());
-    h.app.store.apply_bridge_event(
-        BridgeEvent::ModelsDiscovered {
-            provider_id: "my-provider".into(),
-            seq: seq2,
-            result: Ok(vec!["stale-model".into()]),
-        },
-        h.app.bridge.as_ref(),
-        Instant::now(),
-    );
+    assert!(h.app.store.pending.discovery.is_none());
+    let stale = || BridgeEvent::ModelsDiscovered {
+        provider_id: "my-provider".into(),
+        seq: seq2,
+        result: Ok(vec!["stale-model".into()]),
+    };
+    assert!(!h.app.store.apply_bridge_event(stale(), h.app.bridge.as_ref(), Instant::now()));
     sync_after_state_change(&mut h.app);
-    assert_eq!(h.app.settings.discovered_models, None);
+    assert!(h.app.settings.discovered_models.is_none());
 
     handle_settings(&mut h.app, SettingsAction::DiscoverModels);
-    let seq3 = h.app.settings.provider_editor.as_ref().unwrap().discover_seq().unwrap();
+    let seq3 = h.app.store.pending.discovery.as_ref().unwrap().seq;
+    assert!(!h.app.store.apply_bridge_event(stale(), h.app.bridge.as_ref(), Instant::now()));
+    assert_eq!(h.app.store.pending.discovery.as_ref().unwrap().seq, seq3);
     handle_settings(&mut h.app, SettingsAction::Close);
+    assert!(h.app.store.pending.discovery.is_none());
     h.app.store.apply_bridge_event(
         BridgeEvent::ModelsDiscovered {
             provider_id: "my-provider".into(),
@@ -605,7 +618,7 @@ fn discover_models_invalidates_on_edit_protocol_switch_and_modal_close() {
         Instant::now(),
     );
     sync_after_state_change(&mut h.app);
-    assert_eq!(h.app.settings.discovered_models, None);
+    assert!(h.app.settings.discovered_models.is_none());
 }
 
 #[test]
@@ -627,6 +640,63 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
     );
     sync_after_state_change(&mut app);
     assert!(app.settings.mcp_editor.is_some(), "MCP A completion must not close MCP B editor");
+    app.store.apply_bridge_event(
+        BridgeEvent::McpSaved {
+            workspace_root: None,
+            server_id: "mcp-b".into(),
+            result: Err(RpcError::new("previous save failed")),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert_eq!(app.settings.mcp_editor.as_ref().unwrap().save, McpSave::Idle);
+    assert!(app.store.ui.toasts.iter().any(|toast| toast.message == "previous save failed"));
+
+    let toast_count = app.store.ui.toasts.len();
+    handle_settings(&mut app, SettingsAction::CloseMcpEditor);
+    handle_settings(&mut app, SettingsAction::SelectSection(crate::ui::settings::SettingsSection::Mcp));
+    app.store.apply_bridge_event(
+        BridgeEvent::McpSaved {
+            workspace_root: None,
+            server_id: "mcp-a".into(),
+            result: Err(RpcError::new("closed editor save failed")),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert_eq!(app.settings.mcp_list_error.as_deref(), Some("closed editor save failed"));
+    assert_eq!(
+        app.store.ui.toasts.len(),
+        toast_count,
+        "on-page MCP failure must not duplicate as a toast"
+    );
+    handle_settings(
+        &mut app,
+        SettingsAction::SelectSection(crate::ui::settings::SettingsSection::Appearance),
+    );
+    handle_settings(&mut app, SettingsAction::SelectSection(crate::ui::settings::SettingsSection::Mcp));
+    assert_eq!(app.settings.mcp_list_error.as_deref(), Some("closed editor save failed"));
+    handle_settings(&mut app, SettingsAction::RetryLoadMcp);
+    assert_eq!(app.settings.mcp_list_error, None);
+
+    handle_settings(
+        &mut app,
+        SettingsAction::SelectSection(crate::ui::settings::SettingsSection::Appearance),
+    );
+    app.store.apply_bridge_event(
+        BridgeEvent::McpSaved {
+            workspace_root: None,
+            server_id: "mcp-a".into(),
+            result: Err(RpcError::new("off-tab save failed")),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert_eq!(app.settings.mcp_list_error, None);
+    assert!(app.store.ui.toasts.iter().any(|toast| toast.message == "off-tab save failed"));
 
     app.store.backend.instructions.insert(
         None,
@@ -635,14 +705,17 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
             content: "old".into(),
         },
     );
-    app.store.pending.instructions_save_seq = Some(99);
+    let global = PendingAction::SaveInstructions(None);
+    let project = PendingAction::SaveInstructions(Some(workspace_key("D:/proj")));
+    assert!(app.store.begin_pending(global.clone()));
     sync_after_state_change(&mut app);
     assert!(
-        app.store.pending.instructions_save_seq.is_some(),
+        app.store.is_pending(&global),
         "sync_instruction_draft must not prematurely clear instructions saving state"
     );
 
     let seq_global = app.store.begin_save_instructions(None);
+    assert!(app.store.begin_pending(project.clone()));
     let seq_proj = app.store.begin_save_instructions(Some("D:/proj"));
     assert!(seq_proj > seq_global);
     assert!(app.store.apply_bridge_event(
@@ -661,7 +734,14 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
         app.store.backend.instructions.get(&None).map(|d| d.content.as_str()),
         Some("global-updated")
     );
+    sync_after_state_change(&mut app);
+    let draft = &app.settings.instructions_drafts[&None];
+    assert_eq!(draft.saved, "global-updated");
+    assert_eq!(draft.editor.text, "old");
 
+    assert!(!app.store.is_pending(&global));
+    assert!(app.store.is_pending(&project));
+    assert!(app.store.begin_pending(global.clone()));
     let seq_global_2 = app.store.begin_save_instructions(None);
     assert!(seq_global_2 > seq_global);
     assert!(!app.store.apply_bridge_event(
@@ -676,6 +756,7 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
         None,
         Instant::now(),
     ));
+    assert!(app.store.is_pending(&global));
     assert_eq!(
         app.store.backend.instructions.get(&None).map(|d| d.content.as_str()),
         Some("global-updated")
@@ -720,7 +801,13 @@ fn settings_close_waits_for_every_save_item() {
         app.store.pending.web_search_saving = Some((1, 0));
     });
     assert_blocked("instructions reply", |app| {
-        app.store.pending.instructions_save_seq = Some(7);
+        app.store
+            .pending
+            .settings_completions
+            .push(crate::state::SettingsCompletion::InstructionsSaved {
+                target: None,
+                content: String::new(),
+            });
     });
     assert_blocked("remove mcp", |app| {
         assert!(app.store.begin_pending(PendingAction::RemoveMcp("mcp-a".into())));
@@ -741,9 +828,82 @@ fn settings_close_waits_for_every_save_item() {
     assert!(!app.store.ui.settings_modal_open, "settled saves allow closing Settings");
 
     app.store.open_settings();
+    handle_settings(&mut app, SettingsAction::SelectSection(crate::ui::settings::SettingsSection::Subagents));
     app.store.pending.subagent_settings_seq = Some(1);
+    app.store.apply_bridge_event(
+        BridgeEvent::SubagentSettings {
+            seq: 1,
+            result: Err(RpcError::new("subagent read failed")),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert_eq!(app.store.pending.subagent_settings_error.as_deref(), Some("subagent read failed"));
+    assert!(app.store.ui.toasts.iter().all(|toast| toast.message != "subagent read failed"));
+
+    app.store.pending.subagent_settings_seq = Some(2);
+    app.store.ui.subagent_draft = Some(protocol::SubagentSettings::default());
+    app.store.apply_bridge_event(
+        BridgeEvent::SubagentSettings {
+            seq: 2,
+            result: Err(RpcError::new("subagent on-tab save failed")),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert_eq!(app.store.pending.subagent_settings_error.as_deref(), Some("subagent on-tab save failed"));
+    assert!(app.store.ui.toasts.iter().all(|toast| toast.message != "subagent on-tab save failed"));
+
+    handle_settings(
+        &mut app,
+        SettingsAction::SelectSection(crate::ui::settings::SettingsSection::Appearance),
+    );
+    app.store.pending.subagent_settings_seq = Some(3);
+    app.store.apply_bridge_event(
+        BridgeEvent::SubagentSettings {
+            seq: 3,
+            result: Err(RpcError::new("subagent off-tab save failed")),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert_eq!(app.store.pending.subagent_settings_error.as_deref(), Some("subagent off-tab save failed"));
+    assert!(app.store.ui.toasts.iter().any(|toast| toast.message == "subagent off-tab save failed"));
+
+    app.store.ui.subagent_draft = None;
+    app.store.pending.subagent_settings_seq = Some(4);
     handle_settings(&mut app, SettingsAction::Close);
     assert!(!app.store.ui.settings_modal_open, "reading subagent settings allows closing Settings");
+    app.store.apply_bridge_event(
+        BridgeEvent::SubagentSettings {
+            seq: 4,
+            result: Err(RpcError::new("subagent closed read failed")),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert!(app.store.ui.toasts.iter().all(|toast| toast.message != "subagent closed read failed"));
+
+    app.store.pending.subagent_settings_seq = Some(5);
+    app.store.ui.subagent_draft = Some(protocol::SubagentSettings::default());
+    app.store.apply_bridge_event(
+        BridgeEvent::SubagentSettings {
+            seq: 5,
+            result: Err(RpcError::new("subagent save failed")),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert_eq!(app.store.pending.subagent_settings_error.as_deref(), Some("subagent save failed"));
+    assert!(
+        app.store.ui.toasts.iter().any(|toast| toast.message == "subagent save failed"),
+        "background subagent save failure must still notify after Settings closes"
+    );
 
     app.store.open_settings();
     assert!(app.store.begin_pending(PendingAction::SaveWebSearch));
@@ -1020,20 +1180,23 @@ fn image_cache_budget_protects_visible_and_close_lightbox_clears_pixels() {
         session_id: sid,
         image_id: "img-vis".into(),
     };
-    app.images.lightbox_pixels.insert_with_budget(
-        &lb_key,
-        rune::Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]),
-        1024,
-        1,
-        16 * 1024 * 1024,
-        |_| false,
-    );
     app.image_lightbox = Some(crate::ui::ImageLightboxState {
         key: lb_key.clone(),
         name: "v.png".into(),
         dimensions: Some((1, 1)),
         pixels: None,
     });
+    app.store.apply_bridge_event(
+        BridgeEvent::ImageDecoded {
+            key: lb_key.clone(),
+            result: Ok((1, 1, vec![0, 0, 0, 255])),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert!(app.images.lightbox_pixels(&lb_key).is_some());
+    assert!(app.image_lightbox.as_ref().unwrap().pixels.is_some());
     app.close_lightbox();
     assert!(app.image_lightbox.is_none());
     assert!(app.images.lightbox_pixels(&lb_key).is_none());

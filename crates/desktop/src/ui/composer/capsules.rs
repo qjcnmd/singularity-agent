@@ -16,18 +16,20 @@ use super::{CapsulePopover, ComposerAction, ComposerUi, chevron};
 pub fn capsule_visible(store: &AppStore, kind: CapsulePopover) -> bool {
     match kind {
         CapsulePopover::Project => true,
-        CapsulePopover::Group(group) => group_capsule_visible(store, group),
+        CapsulePopover::Group(group) => {
+            store.selected_workspace().is_some()
+                && group_visible(group, store.active_context_modules().iter().any(|m| m.group == group))
+        }
     }
 }
 
-fn group_capsule_visible(store: &AppStore, group: ContextGroup) -> bool {
-    let Some(ws) = store.active_workspace() else {
-        return false;
-    };
-    if !store.workspaces().iter().any(|w| workspace_key(&w.root) == workspace_key(ws)) {
-        return false;
-    }
-    group == ContextGroup::Mcp || store.active_context_modules().iter().any(|m| m.group == group)
+fn group_visible(group: ContextGroup, has_members: bool) -> bool {
+    group == ContextGroup::Mcp || has_members
+}
+
+fn module_enabled(store: &AppStore) -> impl Fn(&ContextModule) -> bool + '_ {
+    let disabled: BTreeSet<_> = store.backend.prefs.disabled_modules.iter().collect();
+    move |m| m.locked || !disabled.contains(&m.id)
 }
 
 fn capsule_pill(key: &str, label: &str) -> El {
@@ -90,9 +92,7 @@ pub(super) fn context_capsules_bar<S: 'static>(
     ui: &ComposerUi,
     on_action: impl Fn(&mut S, ComposerAction) + Clone + 'static,
 ) -> El {
-    let sel_ws = store
-        .active_workspace()
-        .and_then(|r| store.workspaces().iter().find(|w| workspace_key(&w.root) == workspace_key(r)));
+    let sel_ws = store.selected_workspace();
     let proj_name = sel_ws.map_or_else(|| "选择项目".to_owned(), workspace_name);
     let proj_open = ui.open_capsule == Some(CapsulePopover::Project);
     let pick_ws = on_action.clone();
@@ -124,18 +124,6 @@ pub(super) fn context_capsules_bar<S: 'static>(
         )
         .child(chevron(proj_open, 11.0, tokens.ink_soft));
 
-    let disabled: BTreeSet<&str> = store.backend.prefs.disabled_modules.iter().map(String::as_str).collect();
-    let mods = store.active_context_modules();
-    let ctx_error = store
-        .active_workspace()
-        .and_then(|ws| store.pending.context_preview_errors.get(&workspace_key(ws)))
-        .map(String::as_str);
-    let groups: Vec<(ContextGroup, Vec<&ContextModule>)> = CONTEXT_GROUP_ORDER
-        .into_iter()
-        .filter(|&g| group_capsule_visible(store, g))
-        .map(|g| (g, mods.iter().filter(|m| m.group == g).collect::<Vec<_>>()))
-        .collect();
-
     let mut bar = row()
         .key("composer-context-capsules")
         .w_full()
@@ -145,7 +133,7 @@ pub(super) fn context_capsules_bar<S: 'static>(
         .flex_wrap()
         .center_y()
         .child(project);
-    if let Some(err) = ctx_error {
+    if let Some(err) = store.context_preview_error() {
         let retry_ctx = on_action.clone();
         bar = bar
             .child(el().size(3.0, 3.0).mx(2.0).radius(1.5).fill(tokens.line_strong))
@@ -156,10 +144,24 @@ pub(super) fn context_capsules_bar<S: 'static>(
                     .on_press(move |s: &mut S| retry_ctx(s, ComposerAction::RetryContextPreview))
                     .child(lbl("重试", 11.5, 500.0, 16.0, tokens.accent_ink)),
             );
-    } else if !groups.is_empty() {
+    } else if sel_ws.is_some() {
         bar = bar.child(el().size(3.0, 3.0).mx(2.0).radius(1.5).fill(tokens.line_strong));
     }
-    for (g, members) in groups {
+    if sel_ws.is_none() {
+        return bar;
+    }
+    let modules = store.active_context_modules();
+    let is_enabled = module_enabled(store);
+    for g in CONTEXT_GROUP_ORDER {
+        let mut total = 0;
+        let mut enabled = 0;
+        for module in modules.iter().filter(|m| m.group == g) {
+            total += 1;
+            enabled += usize::from(is_enabled(module));
+        }
+        if !group_visible(g, total > 0) {
+            continue;
+        }
         let title = context_group_label(g);
         let hover_action = on_action.clone();
         let kind = CapsulePopover::Group(g);
@@ -168,11 +170,9 @@ pub(super) fn context_capsules_bar<S: 'static>(
         };
         let highlighted = ui.hovered_capsule == Some(kind) || ui.open_capsule == Some(kind);
         let ink = if highlighted { tokens.ink } else { tokens.ink_faint };
-        let enabled = members.iter().filter(|m| m.locked || !disabled.contains(m.id.as_str())).count();
         let open = ui.open_capsule == Some(kind);
         let layout = on_action.clone();
         let press = on_action.clone();
-        let cnt = format!("{enabled}/{}", members.len());
         let pill = capsule_pill(&format!("composer-capsule-{title}"), title)
             .on_hover_change(hover)
             .on_layout(move |s: &mut S, rect| {
@@ -191,16 +191,12 @@ pub(super) fn context_capsules_bar<S: 'static>(
             continue;
         }
         let title_label = lbl(title, 12.5, 400.0, 17.0, ink);
-        if members.is_empty() {
+        if total == 0 {
             bar = bar.child(pill.child(title_label).help("配置 MCP 服务").child(icons::plus(14.0, ink, 1.8)));
             continue;
         }
-        let count_color = if enabled < members.len() {
-            tokens.accent_ink
-        } else {
-            ink
-        };
-        let digits = members.len().to_string().len() as f32;
+        let count_color = if enabled < total { tokens.accent_ink } else { ink };
+        let digits = total.to_string().len() as f32;
         let number = |value: String| {
             rune::text(value)
                 .font(rune::TextStyle::new(12.0, 400.0).lh(17.0).features("'tnum' 1"))
@@ -209,10 +205,10 @@ pub(super) fn context_capsules_bar<S: 'static>(
         let count = row()
             .center_y()
             .child(row().w(7.5 * digits).justify_end().child(number(enabled.to_string())))
-            .child(number(format!("/{}", members.len())));
+            .child(number(format!("/{total}")));
         let pill = pill
             .gap(3.0)
-            .label(format!("{title} {cnt}"))
+            .label(format!("{title} {enabled}/{total}"))
             .child(title_label)
             .child(count)
             .child(chevron(open, 10.0, ink));
@@ -231,6 +227,7 @@ pub fn capsule_popover_view<S: 'static>(
     if !ui.is_capsule_visible() {
         return None;
     }
+    let rect = ui.capsule_rect(kind)?;
     let mut rows = Vec::new();
     let action_row = |key: &str, name: &str| {
         let dispatch = on_action.clone();
@@ -244,9 +241,10 @@ pub fn capsule_popover_view<S: 'static>(
     };
     match kind {
         CapsulePopover::Project => {
+            let selected = store.active_workspace().map(workspace_key);
             for ws in store.workspaces() {
                 let (key, name) = (workspace_key(&ws.root), workspace_name(ws));
-                let active = store.active_workspace().is_some_and(|r| workspace_key(r) == key);
+                let active = selected.as_ref() == Some(&key);
                 let (pick, close) = (on_action.clone(), on_action.clone());
                 let (item, ink) = action_row(&format!("capsule-ws-{key}"), &name);
                 let mut item = item
@@ -285,15 +283,9 @@ pub fn capsule_popover_view<S: 'static>(
             );
         }
         CapsulePopover::Group(g) => {
-            let disabled: BTreeSet<&str> =
-                store.backend.prefs.disabled_modules.iter().map(String::as_str).collect();
+            let is_enabled = module_enabled(store);
             for m in store.active_context_modules().iter().filter(|m| m.group == g) {
-                let (on, locked, id, tg) = (
-                    m.locked || !disabled.contains(m.id.as_str()),
-                    m.locked,
-                    m.id.clone(),
-                    on_action.clone(),
-                );
+                let (on, locked, id, tg) = (is_enabled(m), m.locked, m.id.clone(), on_action.clone());
                 let hovered = ui.hovered_module.as_deref() == Some(m.id.as_str());
                 let color = if locked {
                     tokens.ink_soft
@@ -340,8 +332,6 @@ pub fn capsule_popover_view<S: 'static>(
             }
         }
     }
-    let rect = ui.capsule_rect(kind)?;
-
     let full_height = if kind == CapsulePopover::Group(ContextGroup::Mcp) {
         5.0 + 26.0 * (rows.len() - 1) as f32 + 8.0
     } else {

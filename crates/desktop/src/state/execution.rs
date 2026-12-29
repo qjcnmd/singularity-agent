@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use protocol::{
     ContextModule, HistoryItem, HistoryMessageRole, SessionReadResult, SessionRuntime, ThreadSummary,
@@ -18,19 +18,55 @@ pub enum SessionContext {
 pub struct SubagentDetail {
     pub agent_id: String,
     pub seq: Option<u64>,
-    pub history: Option<Result<protocol::ThreadHistory, protocol::RpcError>>,
-    pub preparing: Option<protocol::ToolPreparation>,
-    pub timeline: Vec<super::timeline::TimelineRow>,
+    history: Option<Result<protocol::ThreadHistory, protocol::RpcError>>,
+    preparing: Option<protocol::ToolPreparation>,
+    timeline: OnceLock<Vec<super::timeline::TimelineRow>>,
     pub revision: u64,
 }
 
 impl SubagentDetail {
-    pub(super) fn rebuild(&mut self) {
-        self.revision = self.revision.wrapping_add(1);
-        self.timeline = match &self.history {
+    pub(super) fn new(agent_id: String) -> Self {
+        Self { agent_id, ..Self::default() }
+    }
+
+    pub(crate) fn history(&self) -> Option<&Result<protocol::ThreadHistory, protocol::RpcError>> {
+        self.history.as_ref()
+    }
+
+    pub(crate) fn timeline(&self) -> &[super::timeline::TimelineRow] {
+        self.timeline.get_or_init(|| match &self.history {
             Some(Ok(h)) => super::timeline::build_subagent_timeline(&h.turns, self.preparing.as_ref()),
             _ => Vec::new(),
+        })
+    }
+
+    pub(super) fn replace_history(&mut self, result: Result<protocol::ThreadHistory, protocol::RpcError>) {
+        self.invalidate_timeline();
+        self.history = Some(result);
+        self.preparing = None;
+    }
+
+    pub(super) fn update(&mut self, event: Option<TurnEvent>) {
+        // Drop cached TimelineRow Arc<ThreadTurn> handles before Arc::make_mut clones the turn.
+        self.invalidate_timeline();
+        let (Some(event), Some(Ok(history))) = (event, &mut self.history) else {
+            self.seq = None;
+            return;
         };
+        apply_turn_event(
+            &mut history.turns,
+            &mut self.preparing,
+            TurnEventEnvelope {
+                turn_id: None,
+                phase: protocol::SessionPhase::Running,
+                event,
+            },
+        );
+    }
+
+    fn invalidate_timeline(&mut self) {
+        self.timeline.take();
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 

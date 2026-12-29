@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 
 use crate::harness::{
     BackendClient, DEFAULT_TIMEOUT, MockModelServer, ScriptedResponse, TINY_PNG_DATA_URL, TestEnv,
-    find_tool_result, messages_text_sse, messages_tools_sse, responses_sse, write_test_mcp_script,
+    find_tool_result, messages_text_sse, messages_tools_sse, provider_config_json, responses_sse,
+    write_test_mcp_script,
 };
 
 const COMPACT_CONTEXT_WINDOW: u32 = 20_000;
@@ -145,14 +146,17 @@ async fn context_pressure_and_overflow_invariants() {
 
     let mut client = BackendClient::spawn(&env.home).await;
     client
-        .setup_workspace_and_provider(
+        .setup_workspace(
             &ws,
-            "local",
-            "messages",
-            &server.base_url,
-            "compact-model",
-            COMPACT_CONTEXT_WINDOW,
-            2048,
+            &provider_config_json(
+                "local",
+                "messages",
+                "local",
+                &server.base_url,
+                "compact-model",
+                COMPACT_CONTEXT_WINDOW,
+                2048,
+            ),
         )
         .await;
     client.register_test_mcp(&ws, &mcp_script).await;
@@ -160,8 +164,7 @@ async fn context_pressure_and_overflow_invariants() {
     let session_id = client
         .start_session(
             &ws,
-            "local",
-            "compact-model",
+            ("local", "compact-model"),
             None,
             &format!("{USER_TURN_TAG} USER_ORIGIN_MARKER_ROUND_1"),
             vec![json!({ "name": "img.png", "dataUrl": TINY_PNG_DATA_URL })],
@@ -424,13 +427,14 @@ async fn idle_tool_result_clearing_app_server_invariants() {
 
     let mut client = BackendClient::spawn(&env.home).await;
     client
-        .setup_workspace_and_provider(&ws, "local", "messages", &server.base_url, "demo", 512_000, 4096)
+        .setup_workspace(
+            &ws,
+            &provider_config_json("local", "messages", "local", &server.base_url, "demo", 512_000, 4096),
+        )
         .await;
     client.register_test_mcp(&ws, &mcp_script).await;
 
-    let session_id = client
-        .start_session(&ws, "local", "demo", None, "gather tools before idle gap", vec![], vec![])
-        .await;
+    let session_id = client.start_local(&ws, "gather tools before idle gap").await;
     let s1 = client.wait_settled(&session_id).await;
     assert_eq!(s1.pointer("/summary/status").and_then(Value::as_str), Some("completed"));
     client.shutdown().await;
@@ -612,22 +616,24 @@ async fn responses_protocol_compaction_invariants() {
 
     let mut client = BackendClient::spawn(&env.home).await;
     client
-        .setup_workspace_and_provider(
+        .setup_workspace(
             &ws,
-            "resp-local",
-            "responses",
-            &server.base_url,
-            "resp-model",
-            COMPACT_CONTEXT_WINDOW,
-            2048,
+            &provider_config_json(
+                "resp-local",
+                "responses",
+                "resp-local",
+                &server.base_url,
+                "resp-model",
+                COMPACT_CONTEXT_WINDOW,
+                2048,
+            ),
         )
         .await;
 
     let session_id = client
         .start_session(
             &ws,
-            "resp-local",
-            "resp-model",
+            ("resp-local", "resp-model"),
             Some("high"),
             &format!("{USER_TURN_TAG} RESP_ORIGIN_ROUND_1"),
             vec![],

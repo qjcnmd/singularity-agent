@@ -1,13 +1,13 @@
 mod tool_progress;
 pub(crate) use tool_progress::ToolProgress;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::config::selection::SelectedModel;
 use crate::error::{ModelErrorKind, ProviderError};
-use crate::types::{CompletedTurn, Message, ModelStopKind, ModelTurnOutcome, ProviderMessageMetadata};
+use crate::types::{CompletedTurn, Message, ModelStopKind, ModelTurnOutcome};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderStreamEvent {
@@ -36,29 +36,6 @@ pub(crate) fn split_leading_instructions(messages: &[Message]) -> (Option<String
     ((!instructions.is_empty()).then_some(instructions), &messages[instruction_count..])
 }
 
-pub(crate) fn message_metadata_for<'a>(
-    message: &'a Message,
-    selection: &SelectedModel,
-    provider_name: &str,
-    endpoint: &str,
-) -> Option<&'a ProviderMessageMetadata> {
-    message.provider_metadata().filter(|replay| {
-        replay.is_for_model(provider_name, &selection.model_name, selection.protocol, endpoint)
-    })
-}
-
-pub(crate) struct ReasoningWireDecision<'a> {
-    pub(crate) enabled: Option<bool>,
-    pub(crate) effort: Option<&'a str>,
-}
-
-pub(crate) fn reasoning_wire_decision(selection: &SelectedModel) -> ReasoningWireDecision<'_> {
-    ReasoningWireDecision {
-        enabled: selection.reasoning_variant.as_ref().map(|variant| variant != "off"),
-        effort: selection.reasoning_variant.as_deref().filter(|variant| !matches!(*variant, "off" | "on")),
-    }
-}
-
 pub(crate) fn image_data_url<'a>(
     images: &'a HashMap<String, std::sync::Arc<str>>,
     image_id: &str,
@@ -68,10 +45,17 @@ pub(crate) fn image_data_url<'a>(
     })
 }
 
-pub(crate) fn parse_tool_call_arguments(value: Option<&Value>) -> Result<Value, ProviderError> {
+pub(crate) fn take_string(fields: &mut serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    match fields.remove(key) {
+        Some(Value::String(text)) => Some(text),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_tool_call_arguments(value: Option<Value>) -> Result<Value, ProviderError> {
     let reason = match value {
         Some(Value::String(raw)) => return Ok(parse_tool_arguments(raw)),
-        Some(value @ Value::Object(_)) => return Ok(value.clone()),
+        Some(value @ Value::Object(_)) => return Ok(value),
         None => "tool_call_arguments_missing",
         Some(_) => "tool_call_arguments_type_invalid",
     };
@@ -81,14 +65,14 @@ pub(crate) fn parse_tool_call_arguments(value: Option<&Value>) -> Result<Value, 
     ))
 }
 
-pub(crate) fn parse_tool_arguments(raw: &str) -> Value {
-    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
+pub(crate) fn parse_tool_arguments(raw: String) -> Value {
+    serde_json::from_str(&raw).unwrap_or(Value::String(raw))
 }
 
-pub(crate) fn serialize_tool_call_arguments(arguments: &Value) -> String {
+pub(crate) fn serialize_tool_call_arguments(arguments: &Value) -> Cow<'_, str> {
     match arguments {
-        Value::String(raw) => raw.clone(),
-        other => other.to_string(),
+        Value::String(raw) => Cow::Borrowed(raw),
+        other => Cow::Owned(other.to_string()),
     }
 }
 

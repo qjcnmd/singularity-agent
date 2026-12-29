@@ -5,14 +5,13 @@ use protocol::{RpcError, TextDocument};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
-pub(crate) fn read_text_file(resolved: &Path) -> Result<TextDocument, RpcError> {
-    #[cfg(windows)]
-    reject_unsafe_windows_path(resolved).map_err(RpcError::new)?;
-    let shown = app_core::display_path(resolved);
-    let file = std::fs::File::open(resolved).map_err(|error| match error.kind() {
+pub(crate) fn read_text_file(cwd: &str, path: &str) -> Result<TextDocument, RpcError> {
+    let resolved = resolve_safe_path(cwd, path).map_err(RpcError::new)?;
+    let shown = app_core::display_path(&resolved);
+    let file = std::fs::File::open(&resolved).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => RpcError::new(format!("文件不存在：{shown}")),
         std::io::ErrorKind::PermissionDenied
-            if std::fs::metadata(resolved).is_ok_and(|metadata| !metadata.is_file()) =>
+            if std::fs::metadata(&resolved).is_ok_and(|metadata| !metadata.is_file()) =>
         {
             RpcError::new(format!("不是文件：{shown}"))
         }
@@ -22,15 +21,16 @@ pub(crate) fn read_text_file(resolved: &Path) -> Result<TextDocument, RpcError> 
     if !metadata.is_file() {
         return Err(RpcError::new(format!("不是文件：{shown}")));
     }
+    let too_large = || RpcError::new(format!("文件超过 2 MB，请用编辑器打开：{shown}"));
     if metadata.len() > MAX_FILE_BYTES {
-        return Err(RpcError::new(format!("文件超过 2 MB，请用编辑器打开：{shown}")));
+        return Err(too_large());
     }
     let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).expect("file size is at most 2 MiB"));
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| RpcError::new(format!("{shown}: {error}")))?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(RpcError::new(format!("文件超过 2 MB，请用编辑器打开：{shown}")));
+        return Err(too_large());
     }
     if memchr::memchr(0, &bytes).is_some() {
         return Err(RpcError::new(format!("不是文本文件：{shown}")));

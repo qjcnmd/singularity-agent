@@ -81,6 +81,13 @@ impl Activity {
         }
     }
 
+    pub(super) fn last_tool(&self) -> Option<(&str, &serde_json::Value)> {
+        self.items.iter().rev().find_map(|item| match item {
+            HistoryItem::Tool { name, args, .. } => Some((name.as_str(), args)),
+            _ => None,
+        })
+    }
+
     pub fn merge_turn(&self, page: &mut ThreadHistory, turn_id: &str) {
         let Some(turn_arc) = page.turns.last_mut() else {
             return;
@@ -92,11 +99,8 @@ impl Activity {
         turn.status = TurnStatus::Running;
         page.summary.status = Some(turn.status);
         turn.stats = None;
-        let active_by_id: HashMap<&str, usize> = if self.items.is_empty() {
-            HashMap::new()
-        } else {
-            self.items.iter().enumerate().map(|(idx, item)| (item.id(), idx)).collect()
-        };
+        let active_by_id: HashMap<_, _> =
+            self.items.iter().enumerate().map(|(idx, item)| (item.id(), idx)).collect();
         let mut matched = vec![false; self.items.len()];
         for saved in &mut turn.items {
             if let HistoryItem::Tool { status, result: None, .. } = saved {

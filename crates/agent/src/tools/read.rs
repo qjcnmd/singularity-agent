@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::file_ops::{FileReadTracker, resolve_tool_path};
 use super::registry::{
-    ABORTED_MESSAGE, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, OutputBudget, ToolDisplay, ToolExecution,
-    default_cap_summary, default_max_kb, error_result,
+    ABORTED_MESSAGE, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, OutputBudget, ToolExecution, default_cap_summary,
+    default_max_kb, error_result,
 };
 use protocol::BuiltinToolName;
 
@@ -211,7 +211,7 @@ fn execute_reader(
     }
 
     if line_number == 0 && start_line_display == 1 {
-        return ToolExecution::text(String::new()).with_read_source(read_source(start_line_display, &state));
+        return ToolExecution::read(String::new(), read_source(start_line_display, &state));
     }
 
     if start_line >= line_number {
@@ -222,7 +222,7 @@ fn execute_reader(
 
     if sandbox_mode {
         let source = read_source(start_line_display, &state);
-        return ToolExecution::text(state.display_body).with_read_source(source);
+        return ToolExecution::read(state.display_body, source);
     }
 
     if state.selected_truncated {
@@ -247,10 +247,7 @@ fn execute_reader(
 
     let source = read_source(start_line_display, &state);
     let (llm_output, display_output) = render_read_output(start_line_display, state);
-    ToolExecution::text(llm_output).with_read_source(source).with_display(ToolDisplay {
-        output: display_output,
-        background_task_id: None,
-    })
+    ToolExecution::read(llm_output, source).with_display(display_output, None)
 }
 
 fn skip_lines(
@@ -457,5 +454,5 @@ fn read_directory_listing(dir: &Path, display_path: &str, output_budget: OutputB
     }
     let trimmed_len = out.trim_end().len();
     out.truncate(trimmed_len);
-    ToolExecution::text(out.clone()).with_display(ToolDisplay { output: out, background_task_id: None })
+    ToolExecution::text(out)
 }

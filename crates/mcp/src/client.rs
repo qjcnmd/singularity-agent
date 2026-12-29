@@ -1,4 +1,7 @@
-use crate::{McpError, config::ServerConfig};
+use crate::{
+    McpError,
+    config::{ServerConfig, ValidatedServer},
+};
 use protocol::McpTransportConfig;
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
@@ -22,9 +25,14 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Connection {
     peer: Peer<RoleClient>,
-    service: tokio::sync::Mutex<Option<RunningService<RoleClient, Handler>>>,
     stderr: Option<StderrCapture>,
-    config: ServerConfig,
+    config: Arc<ServerConfig>,
+}
+
+/// Only the slot worker owns shutdown. A tool snapshot can outlive that worker.
+pub(crate) struct RunningConnection {
+    pub(crate) connection: Arc<Connection>,
+    service: RunningService<RoleClient, Handler>,
 }
 
 struct Handler {
@@ -87,11 +95,13 @@ impl StderrCapture {
         }
     }
 
-    async fn read_tail(&self) -> String {
+    async fn append_tail(&self, message: &mut String) {
         self.finish().await;
         let logs = self.logs.lock().expect("MCP stderr lock poisoned");
-        let start = logs.iter().position(|byte| byte & 0xc0 != 0x80).unwrap_or(logs.len());
-        String::from_utf8_lossy(&logs[start..]).into_owned()
+        if let Some(start) = logs.iter().position(|byte| byte & 0xc0 != 0x80) {
+            message.push('\n');
+            message.push_str(&String::from_utf8_lossy(&logs[start..]));
+        }
     }
 }
 
@@ -112,10 +122,10 @@ impl Connection {
 
     pub(crate) async fn connect(
         cwd: &Path,
-        config: ServerConfig,
+        server: &ValidatedServer,
         cancel: &CancellationToken,
         signal: &CancellationToken,
-    ) -> Result<Self, McpError> {
+    ) -> Result<RunningConnection, McpError> {
         if cancel.is_cancelled() || signal.is_cancelled() {
             return Err(McpError::new("MCP 连接已取消。"));
         }
@@ -123,6 +133,7 @@ impl Connection {
             .map_err(|()| McpError::new(format!("MCP 项目目录无法转换为文件 URI：{}", cwd.display())))?
             .to_string();
         let handler = Handler { root };
+        let config = &server.config;
         let startup = Duration::from_secs(config.startup_timeout_sec);
         let (result, stderr) = match &config.transport {
             McpTransportConfig::Stdio { command, args, cwd: configured_cwd, env } => {
@@ -136,11 +147,11 @@ impl Connection {
                 let res = connect_stdio(cwd, handler, &stderr_capture, stdio, startup, cancel, signal).await;
                 (res, Some(stderr_capture))
             }
-            McpTransportConfig::Http { url, headers } => {
+            McpTransportConfig::Http { url, .. } => {
                 let res = tokio::select! {
                     biased;
                     () = either_cancelled(cancel, signal) => Err(McpError::new("MCP 连接已取消。")),
-                    res = tokio::time::timeout(startup, connect_http(handler, url, headers)) => {
+                    res = tokio::time::timeout(startup, connect_http(handler, url, server)) => {
                         res.unwrap_or_else(|_| {
                             Err(McpError::new(format!("MCP 初始化超过 {} 秒。", config.startup_timeout_sec)))
                         })
@@ -152,40 +163,28 @@ impl Connection {
         let service = match result {
             Ok(service) => service,
             Err(error) => {
-                let logs = match stderr {
-                    Some(stderr) => stderr.read_tail().await,
-                    None => String::new(),
-                };
-                let message = error.to_string();
-                return Err(McpError::new(config.redact(if logs.is_empty() {
-                    message
-                } else {
-                    format!("{message}\n{logs}")
-                })));
+                let mut message = error.to_string();
+                if let Some(stderr) = stderr {
+                    stderr.append_tail(&mut message).await;
+                }
+                return Err(McpError::new(config.redact(message)));
             }
         };
         service.set_response_cache_config(rmcp::service::ClientCacheConfig::disabled()).await;
-        Ok(Self {
+        let connection = Arc::new(Self {
             peer: service.peer().clone(),
-            service: tokio::sync::Mutex::new(Some(service)),
             stderr,
-            config,
-        })
+            config: Arc::clone(config),
+        });
+        Ok(RunningConnection { connection, service })
     }
 
-    async fn format_error(&self, message: String) -> McpError {
-        let message = if self.is_closed()
+    async fn format_error(&self, mut message: String) -> McpError {
+        if self.is_closed()
             && let Some(stderr) = &self.stderr
         {
-            let logs = stderr.read_tail().await;
-            if logs.is_empty() {
-                message
-            } else {
-                format!("{message}\n{logs}")
-            }
-        } else {
-            message
-        };
+            stderr.append_tail(&mut message).await;
+        }
         let message = self.config.redact(message);
         if self.is_closed() {
             McpError::retired(message)
@@ -231,17 +230,10 @@ impl Connection {
                 request_id = Some(request.id.clone());
                 request.await_response().await
             }) => match result {
-                Ok(result) => {
-                    let result = match result {
-                        Ok(result) => result,
-                        Err(error) => {
-                            return Err(self.format_error(format!("MCP 调用失败：{error}")).await);
-                        }
-                    };
-                    return match result {
-                        ServerResult::CallToolResult(result) => Ok(result),
-                        _ => Err(McpError::new("MCP 服务器返回了不支持的工具结果。")),
-                    };
+                Ok(Ok(ServerResult::CallToolResult(result))) => return Ok(result),
+                Ok(Ok(_)) => return Err(McpError::new("MCP 服务器返回了不支持的工具结果。")),
+                Ok(Err(error)) => {
+                    return Err(self.format_error(format!("MCP 调用失败：{error}")).await);
                 }
                 Err(_) => format!("MCP 调用超过 {} 秒。", self.config.tool_timeout_sec),
             },
@@ -263,26 +255,25 @@ impl Connection {
         };
         Err(McpError::new(message))
     }
+}
 
-    pub(crate) async fn close(&self) {
-        let mut guard = self.service.lock().await;
-        if let Some(mut service) = guard.take() {
-            // rmcp 在 Windows 等待 1 轮 3s，在 Unix 依次等待 stdin EOF (3s) 与 SIGTERM (3s) 共 6s 后才执行 child.kill()；
-            // 预留额外时间确保超时后能走到进程组 killpg(SIGKILL) 并完成回收。
-            #[cfg(unix)]
-            const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
-            #[cfg(not(unix))]
-            const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-            match service.close_with_timeout(CLOSE_TIMEOUT).await {
-                Ok(Some(_)) => {}
-                Ok(None) => tracing::warn!(timeout_secs = CLOSE_TIMEOUT.as_secs(), "MCP shutdown timed out"),
-                Err(error) => {
-                    tracing::warn!(error = %self.config.redact(error.to_string()), "MCP shutdown failed");
-                }
+impl RunningConnection {
+    pub(crate) async fn close(mut self) {
+        // rmcp 在 Windows 等待 1 轮 3s，在 Unix 依次等待 stdin EOF (3s) 与 SIGTERM (3s) 共 6s 后才执行 child.kill()；
+        // 预留额外时间确保超时后能走到进程组 killpg(SIGKILL) 并完成回收。
+        #[cfg(unix)]
+        const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
+        #[cfg(not(unix))]
+        const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+        match self.service.close_with_timeout(CLOSE_TIMEOUT).await {
+            Ok(Some(_)) => {}
+            Ok(None) => tracing::warn!(timeout_secs = CLOSE_TIMEOUT.as_secs(), "MCP shutdown timed out"),
+            Err(error) => {
+                tracing::warn!(error = %self.connection.config.redact(error.to_string()), "MCP shutdown failed");
             }
         }
-        drop(guard);
-        if let Some(stderr) = &self.stderr {
+        drop(self.service);
+        if let Some(stderr) = &self.connection.stderr {
             stderr.finish().await;
         }
     }
@@ -441,22 +432,11 @@ fn shared_http_client() -> Result<reqwest::Client, McpError> {
 async fn connect_http(
     handler: Handler,
     url: &str,
-    headers: &std::collections::BTreeMap<String, String>,
+    server: &ValidatedServer,
 ) -> Result<RunningService<RoleClient, Handler>, McpError> {
     let client = shared_http_client()?;
-    let headers = headers
-        .iter()
-        .map(|(name, value)| {
-            let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
-                .map_err(|error| McpError::new(format!("MCP 请求头名称无效（{name}）：{error}")))?;
-            let mut header_value = reqwest::header::HeaderValue::from_str(value)
-                .map_err(|error| McpError::new(format!("MCP 请求头值无效（{name}）：{error}")))?;
-            header_value.set_sensitive(true);
-            Ok((header_name, header_value))
-        })
-        .collect::<Result<_, McpError>>()?;
-    let mut transport_config =
-        StreamableHttpClientTransportConfig::with_uri(url.to_owned()).custom_headers(headers);
+    let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.to_owned())
+        .custom_headers(server.http_headers.clone());
     // 会话过期也直接报告调用失败，不能由 SDK 重放可能有副作用的工具。
     transport_config.reinit_on_expired_session = false;
     let transport = StreamableHttpClientTransport::with_client(client, transport_config);

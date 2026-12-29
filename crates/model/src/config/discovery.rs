@@ -5,13 +5,13 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::{configuration_error, validate_identifier};
+use super::{ApiKey, configuration_error, validate_identifier};
 use crate::error::{
     ModelErrorKind, ProviderError, bounded_provider_error_diagnostic, provider_error_kind_for_http_status,
 };
 use crate::transport::http::{
-    BoundedBodyReadError, apply_provider_auth, cached_client, provider_cancelled_error, provider_future_with,
-    read_bounded_body, read_http_error, transport_error_source,
+    apply_provider_auth, cached_client, provider_future_with, read_bounded_body, read_http_error,
+    transport_error_source,
 };
 
 const MAX_DISCOVERY_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -28,25 +28,20 @@ fn discovery_client() -> Result<reqwest::Client, ProviderError> {
 
 pub(crate) async fn discover(
     base_url: &str,
-    api_key: &str,
+    api_key: &ApiKey,
     protocol: protocol::ProviderApiProtocol,
     cancellation: &CancellationToken,
 ) -> Result<Vec<String>, ProviderError> {
     let client = discovery_client()?;
-    let path = match protocol {
-        protocol::ProviderApiProtocol::Messages | protocol::ProviderApiProtocol::Responses => "/models",
-    };
-    let request =
-        apply_provider_auth(client.get(crate::provider::endpoint(base_url, path)), protocol, api_key)?;
+    let url = crate::provider::endpoint(base_url, "/models");
+    let request = apply_provider_auth(client.get(url), protocol, api_key);
     let response = provider_future_with(cancellation, request.send(), discovery_transport_error).await?;
     if !response.status().is_success() {
-        return Err(discovery_http_error(response, api_key, cancellation).await);
+        return Err(discovery_http_error(response, api_key.as_str(), cancellation).await);
     }
-    let bytes = match read_bounded_body(response, MAX_DISCOVERY_BODY_BYTES + 1, Some(cancellation)).await {
-        Ok(bytes) => bytes,
-        Err(BoundedBodyReadError::Transport(error)) => return Err(discovery_transport_error(error)),
-        Err(BoundedBodyReadError::Cancelled) => return Err(provider_cancelled_error()),
-    };
+    let bytes =
+        read_bounded_body(response, MAX_DISCOVERY_BODY_BYTES + 1, cancellation, discovery_transport_error)
+            .await?;
     if bytes.len() > MAX_DISCOVERY_BODY_BYTES {
         return Err(ProviderError::new(ModelErrorKind::Other, "模型目录响应过大。"));
     }
@@ -54,7 +49,7 @@ pub(crate) async fn discover(
         let detail = bounded_provider_error_diagnostic(&error.to_string());
         ProviderError::new(ModelErrorKind::Other, format!("提供方未返回有效的模型目录（{detail}）。"))
     })?;
-    read_listing(protocol, &body)
+    read_listing(&body)
 }
 
 fn discovery_transport_error(error: reqwest::Error) -> ProviderError {
@@ -64,13 +59,11 @@ fn discovery_transport_error(error: reqwest::Error) -> ProviderError {
     )
 }
 
-fn read_listing(protocol: protocol::ProviderApiProtocol, body: &Value) -> Result<Vec<String>, ProviderError> {
-    let data = match protocol {
-        protocol::ProviderApiProtocol::Messages | protocol::ProviderApiProtocol::Responses => {
-            body.get("data").and_then(Value::as_array)
-        }
-    }
-    .ok_or_else(|| ProviderError::new(ModelErrorKind::Other, "提供方未返回 data 模型列表。"))?;
+fn read_listing(body: &Value) -> Result<Vec<String>, ProviderError> {
+    let data = body
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ProviderError::new(ModelErrorKind::Other, "提供方未返回 data 模型列表。"))?;
     let mut models = BTreeSet::new();
     for entry in data {
         if let Some(id) = entry.get("id").and_then(Value::as_str)

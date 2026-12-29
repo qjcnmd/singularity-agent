@@ -1,17 +1,20 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use protocol::{SessionPhase, ThreadSummary, Workspace};
+use protocol::{SessionOperation, SessionPhase, ThreadSummary, TurnStatus, Workspace};
 use rune::{Color, Cursor, El, ScrollSpec, col, el, row};
 
 use crate::icons;
 use crate::state::AppStore;
 use crate::state::copy::workspace_name;
-use crate::state::sync::{LiveSessionState, session_state_badge};
+use crate::state::sync::LiveSessionState;
 use crate::state::workspace::workspace_key;
 use crate::theme::{RADIUS_MD, ThemeTokens};
 use crate::ui::primitives::lbl;
 
-use super::{SidebarAction, SidebarUi, VISIBLE_SESSION_LIMIT, icon_btn, nav_row, smooth_anim};
+use super::{
+    SESSION_ROW_GAP, SESSION_ROW_HEIGHT, SidebarAction, SidebarUi, VISIBLE_SESSION_LIMIT, icon_btn, nav_row,
+    smooth_anim,
+};
 
 fn rename_row<S: 'static>(
     edit: &super::SessionRename,
@@ -47,7 +50,7 @@ fn rename_row<S: 'static>(
         });
     row()
         .w_full()
-        .h(32.0)
+        .h(SESSION_ROW_HEIGHT)
         .pl(34.0)
         .pr(10.0)
         .radius(RADIUS_MD)
@@ -111,12 +114,7 @@ pub(super) fn workspace_section<S: 'static>(
             on_action.clone(),
         ));
         if !sessions.is_empty() {
-            let show_all = ui.expanded_workspaces.contains(&root);
-            let visible = if show_all {
-                sessions
-            } else {
-                &sessions[..sessions.len().min(VISIBLE_SESSION_LIMIT)]
-            };
+            let visible = ui.visible_sessions(&root, sessions);
             let slider_active = ui.session_slider_ws.as_deref() == Some(root.as_str())
                 && visible.iter().any(|s| store.active_session_id() == Some(s.thread_id.as_str()));
             let untitled = |s: &ThreadSummary| s.title.as_deref().is_none_or(|t| t.trim().is_empty());
@@ -131,7 +129,7 @@ pub(super) fn workspace_section<S: 'static>(
                 untitled_order.sort_unstable();
             }
             let untitled_total = untitled_order.len();
-            let mut sc = col().w_full().py(2.0).gap(2.0);
+            let mut sc = col().w_full().py(SESSION_ROW_GAP).gap(SESSION_ROW_GAP);
             for session in visible {
                 if let Some(edit) = ui.rename.as_ref().filter(|r| r.session_id == session.thread_id) {
                     sc = sc.child(rename_row(edit, tokens, on_ui, on_action.clone()));
@@ -168,10 +166,9 @@ pub(super) fn workspace_section<S: 'static>(
             }
             if sessions.len() > VISIBLE_SESSION_LIMIT {
                 let (toggle_root, more_act) = (root.clone(), on_action.clone());
-                let more_lbl = if show_all {
-                    "收起".to_owned()
-                } else {
-                    format!("更多 ({})", sessions.len() - VISIBLE_SESSION_LIMIT)
+                let more_lbl = match sessions.len() - visible.len() {
+                    0 => "收起".to_owned(),
+                    remaining => format!("更多 ({remaining})"),
                 };
                 let more_btn = el()
                     .key(format!("sidebar-more-{ws_idx}"))
@@ -198,7 +195,7 @@ pub(super) fn workspace_section<S: 'static>(
                     .key(format!("sidebar-session-slider-{ws_idx}"))
                     .absolute(0.0, ui.session_slider.current_y())
                     .w_full()
-                    .h(32.0)
+                    .h(SESSION_ROW_HEIGHT)
                     .radius(RADIUS_MD)
                     .fill(tokens.soft_fill_hover);
                 el().w_full().child(pill).child(sc)
@@ -330,16 +327,17 @@ pub(super) fn session_row<S: 'static>(
     tokens: &ThemeTokens,
     on_action: impl Fn(&mut S, SidebarAction) + Clone + 'static,
 ) -> El {
-    let badge = session_state_badge(session, live);
-    let is_running = live.is_some_and(|l| l.phase != SessionPhase::Idle);
+    let is_running = live.is_some_and(|session| session.phase != SessionPhase::Idle);
     let dot_color = if is_running {
         Some(tokens.accent)
-    } else if unread && !selected {
-        match badge.class_name {
-            "completed" => Some(tokens.positive),
-            "failed" | "interrupted" => Some(tokens.danger),
-            _ => None,
-        }
+    } else if selected || !unread {
+        None
+    } else if live.and_then(|l| l.failure.as_ref()).is_some_and(|f| f.source == SessionOperation::Turn)
+        || matches!(session.status, Some(TurnStatus::Failed | TurnStatus::Interrupted))
+    {
+        Some(tokens.danger)
+    } else if session.status == Some(TurnStatus::Completed) {
+        Some(tokens.positive)
     } else {
         None
     };
@@ -363,7 +361,7 @@ pub(super) fn session_row<S: 'static>(
     let mut item = row()
         .key(format!("sidebar-session-{}", session.thread_id))
         .w_full()
-        .h(32.0)
+        .h(SESSION_ROW_HEIGHT)
         .pl(34.0)
         .pr(10.0)
         .gap(6.0)

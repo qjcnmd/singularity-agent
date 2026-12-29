@@ -38,7 +38,7 @@ pub(in crate::ui) fn model_avatar(
     store: &AppStore,
     tokens: &ThemeTokens,
 ) -> El {
-    let catalog = store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
+    let catalog = store.model_catalog();
     let icon = selected_model(catalog, Some(&agent.selection))
         .and_then(|c| c.model.icon.as_deref())
         .and_then(find_model_icon);

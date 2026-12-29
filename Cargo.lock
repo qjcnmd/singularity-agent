@@ -87,7 +87,6 @@ version = "0.1.0"
 dependencies = [
  "agent",
  "app_core",
- "base64 0.22.1",
  "mcp",
  "memchr",
  "model",
@@ -1250,7 +1249,6 @@ dependencies = [
  "protocol",
  "reqwest",
  "rmcp",
- "rustls",
  "serde",
  "serde_json",
  "tokio",
@@ -1314,7 +1312,6 @@ dependencies = [
  "proptest",
  "protocol",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "time",

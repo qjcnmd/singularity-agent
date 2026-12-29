@@ -13,6 +13,7 @@ use protocol::{
 
 #[derive(Default)]
 pub(crate) struct HistoryProjector {
+    error: Option<String>,
     usage: SessionModelUsage,
     latest_context: Option<LatestContextUsage>,
     last_observed_entry_id: Option<String>,
@@ -22,16 +23,31 @@ pub(crate) struct HistoryProjector {
 }
 
 impl HistoryProjector {
-    pub(crate) fn from_session(session: &SessionData) -> Result<Self, SessionError> {
+    pub(crate) fn from_session(session: &SessionData) -> Self {
         let mut projector = Self::default();
         for entry in session.entries() {
-            projector.apply_entry(entry, session.branch_info(entry.id()))?;
+            if let Err(error) = projector.apply_entry(entry, session.branch_info(entry.id())) {
+                return Self {
+                    error: Some(error.to_string()),
+                    ..Self::default()
+                };
+            }
         }
-        Ok(projector)
+        projector
     }
 
     pub(crate) fn apply_committed_entry(&mut self, entry: &SessionEntry) -> Result<bool, SessionError> {
-        self.apply_entry(entry, None)
+        if self.error.is_some() {
+            return Ok(false);
+        }
+        self.apply_entry(entry, None).inspect_err(|error| self.error = Some(error.to_string()))
+    }
+
+    pub(crate) fn turns(&self) -> Result<&[Arc<ThreadTurn>], SessionError> {
+        match &self.error {
+            Some(error) => Err(SessionError::InvalidSession(error.clone())),
+            None => Ok(&self.turns),
+        }
     }
 
     pub(crate) fn apply_observation(&mut self, entry_id: &str, observation: &RequestObservation) {
@@ -58,8 +74,14 @@ impl HistoryProjector {
         }
     }
 
-    pub(crate) fn reset_context_usage(&mut self) {
-        self.latest_context = None;
+    pub(crate) fn reset_context_usage(
+        &mut self,
+        model: &ModelSelection,
+        context_window: Option<u64>,
+    ) -> bool {
+        self.latest_context
+            .take()
+            .is_some_and(|latest| latest.resolve(model, context_window).is_some())
     }
 
     pub(crate) fn estimated_bytes(&self) -> usize {
@@ -96,11 +118,11 @@ impl HistoryProjector {
         self.latest_context.as_ref().and_then(|latest| latest.resolve(selected, capacity))
     }
 
-    pub(crate) fn snapshot(&self, summary: &ThreadSummary) -> ThreadHistory {
-        ThreadHistory {
+    pub(crate) fn snapshot(&self, summary: &ThreadSummary) -> Result<ThreadHistory, SessionError> {
+        Ok(ThreadHistory {
+            turns: self.turns()?.to_vec(),
             summary: summary.clone(),
-            turns: self.turns.clone(),
-        }
+        })
     }
 
     fn apply_entry(
@@ -114,14 +136,6 @@ impl HistoryProjector {
         if let Some(observation) = entry.request_observation() {
             self.apply_observation(entry.id(), observation);
         }
-        self.apply_entry_body(entry, branch)
-    }
-
-    fn apply_entry_body(
-        &mut self,
-        entry: &SessionEntry,
-        branch: Option<&BranchInfo>,
-    ) -> Result<bool, SessionError> {
         if let SessionEntry::Record {
             id: turn_id,
             timestamp,
@@ -189,26 +203,22 @@ impl HistoryProjector {
                             "tool result {id} refers to missing tool call {tool_call_id}"
                         ))
                     })?;
-                    let HistoryItem::Tool { result, status, name, args, todos, .. } =
-                        &mut turn.items[position]
-                    else {
+                    let HistoryItem::Tool { result, status, todos, .. } = &mut turn.items[position] else {
                         unreachable!("tool positions contain calls");
                     };
                     let displayed = agent::message::public_tool_result(message, display.as_ref())
                         .expect("matched a tool result message");
-                    let succeeded = !displayed.is_error;
                     *status = if displayed.is_error {
                         ToolStatus::Failed
                     } else {
                         ToolStatus::Completed
                     };
-                    if succeeded
-                        && protocol::BuiltinToolName::from_name(name) == Some(protocol::BuiltinToolName::Todo)
-                        && let Some(parsed) = TodoItem::parse_list(args)
+                    if !displayed.is_error
+                        && let Some(parsed) = todos
+                        && self.todos != *parsed
                     {
-                        *todos = Some(parsed.clone());
-                        todos_changed = self.todos != parsed;
-                        self.todos = parsed;
+                        self.todos.clone_from(parsed);
+                        todos_changed = true;
                     }
                     *result = Some(displayed);
                 }

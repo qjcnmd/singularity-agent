@@ -4,15 +4,14 @@ use serde_json::value::RawValue;
 use tokio_util::sync::CancellationToken;
 
 use super::{parse_openai_responses_response, summary_part_separator};
-use crate::config::selection::{ProviderConfig, SelectedModel};
-use crate::error::{ProviderError, provider_embedded_error, provider_error_fields};
+use crate::error::{ProviderError, provider_embedded_error};
 use crate::provider::ProviderStreamEvent;
 use crate::transport::stream::{
-    SseStreamDecoder, embedded_stream_error_raw, is_json_object_bytes, json_parse_malformed_error,
-    parse_sse_json_value, provider_stream_malformed_error, provider_stream_unterminated_error, raw_obj,
-    raw_str, raw_u64, read_sse_stream, stream_premature_eof_error,
+    SseStreamDecoder, embedded_stream_error_raw, parse_sse_event, provider_stream_malformed_error,
+    provider_stream_unterminated_error, raw_obj, raw_str, raw_u64, read_sse_stream,
+    stream_premature_eof_error,
 };
-use crate::types::{Message, ModelTurnOutcome};
+use crate::types::{Message, ModelTurnOutcome, ProviderMessageMetadata};
 
 const MALFORMED_STREAM_MESSAGE: &str = "provider Responses stream was malformed";
 
@@ -20,13 +19,12 @@ pub(crate) async fn read_responses_sse_stream(
     cancellation: &CancellationToken,
     response: reqwest::Response,
     on_event: &mut (dyn FnMut(ProviderStreamEvent) + Send),
-    config: &ProviderConfig,
-    selection: &SelectedModel,
-    endpoint: &str,
+    target: ProviderMessageMetadata,
+    api_key: &str,
 ) -> ModelTurnOutcome {
-    let mut decoder = ResponsesSseDecoder::new(on_event, &config.api_key);
+    let mut decoder = ResponsesSseDecoder::new(on_event, api_key);
     let result = read_sse_stream(cancellation, response, &mut decoder).await;
-    decoder.finish(result, config, selection, endpoint)
+    decoder.finish(result, target)
 }
 
 struct ResponsesSseDecoder<'a> {
@@ -69,27 +67,22 @@ impl SseStreamDecoder for ResponsesSseDecoder<'_> {
     }
 
     fn dispatch_event(&mut self, data: &[u8]) -> Result<(), ProviderError> {
-        if !is_json_object_bytes(data) {
-            let _ = parse_sse_json_value(data, MALFORMED_STREAM_MESSAGE)?;
-            return Err(provider_responses_stream_malformed_error("event_type_missing"));
-        }
-        let event: ResponsesSseEvent<'_> = serde_json::from_slice(data)
-            .map_err(|error| json_parse_malformed_error(MALFORMED_STREAM_MESSAGE, &error))?;
+        let event: ResponsesSseEvent<'_> = parse_sse_event(data, MALFORMED_STREAM_MESSAGE)?;
         let payload_type = raw_str(event.event_type)
             .ok_or_else(|| provider_responses_stream_malformed_error("event_type_missing"))?;
-        let completed = payload_type == "response.completed";
         match payload_type.as_ref() {
             "response.output_item.added" => {
                 #[derive(Deserialize)]
                 struct AddedItem {
                     r#type: String,
-                    name: String,
+                    name: Option<String>,
                 }
                 if let Some(index) = raw_u64(event.output_index)
-                    && let Ok(Some(item)) = raw_obj::<AddedItem>(event.item)
+                    && let Ok(Some(item)) = raw_obj::<AddedItem>(event.item, MALFORMED_STREAM_MESSAGE)
                     && item.r#type == "function_call"
+                    && let Some(name) = item.name
                 {
-                    self.tools.start(index, item.name);
+                    self.tools.start(index, name);
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -149,10 +142,9 @@ impl SseStreamDecoder for ResponsesSseDecoder<'_> {
                 }
             }
             "response.completed" | "response.incomplete" => {
-                let response = raw_obj::<Value>(event.response)
-                    .map_err(|error| json_parse_malformed_error(MALFORMED_STREAM_MESSAGE, &error))?
-                    .ok_or_else(|| {
-                        provider_responses_stream_malformed_error(if completed {
+                let response =
+                    raw_obj::<Value>(event.response, MALFORMED_STREAM_MESSAGE)?.ok_or_else(|| {
+                        provider_responses_stream_malformed_error(if payload_type == "response.completed" {
                             "completed_response_missing"
                         } else {
                             "incomplete_response_missing"
@@ -175,10 +167,8 @@ impl SseStreamDecoder for ResponsesSseDecoder<'_> {
                     #[serde(default)]
                     error: Option<Value>,
                 }
-                let fields = raw_obj::<FailedResponse>(event.response)
-                    .map_err(|error| json_parse_malformed_error(MALFORMED_STREAM_MESSAGE, &error))?
+                let fields = raw_obj::<FailedResponse>(event.response, MALFORMED_STREAM_MESSAGE)?
                     .and_then(|resp| resp.error)
-                    .map(|error| provider_error_fields(&error))
                     .unwrap_or_default();
                 return Err(provider_embedded_error(
                     &fields,
@@ -212,21 +202,15 @@ impl<'a> ResponsesSseDecoder<'a> {
         }
     }
 
-    fn finish(
-        mut self,
-        result: Result<(), ProviderError>,
-        config: &ProviderConfig,
-        selection: &SelectedModel,
-        endpoint: &str,
-    ) -> ModelTurnOutcome {
+    fn finish(self, result: Result<(), ProviderError>, target: ProviderMessageMetadata) -> ModelTurnOutcome {
         let result = result.and_then(|()| {
-            let payload = self.terminal_response.take().ok_or_else(|| {
+            let payload = self.terminal_response.ok_or_else(|| {
                 stream_premature_eof_error(
                     "provider Responses stream did not contain a completed terminal",
                     self.received_event,
                 )
             })?;
-            parse_openai_responses_response(config, payload, &selection.model_name, endpoint)
+            parse_openai_responses_response(payload, target, self.api_key)
         });
         match result {
             Ok(outcome) => outcome,
@@ -245,12 +229,11 @@ fn provider_responses_stream_malformed_error(reason: &'static str) -> ProviderEr
 #[cfg(test)]
 pub(crate) fn decode_responses_stream_chunks(
     chunks: &[&[u8]],
-    config: &ProviderConfig,
-    selection: &SelectedModel,
-    endpoint: &str,
+    target: ProviderMessageMetadata,
+    api_key: &str,
 ) -> ModelTurnOutcome {
     let mut noop = |_| {};
-    let mut decoder = ResponsesSseDecoder::new(&mut noop, &config.api_key);
+    let mut decoder = ResponsesSseDecoder::new(&mut noop, api_key);
     let result = crate::transport::stream::drive_sse_decoder_chunks(chunks, &mut decoder);
-    decoder.finish(result, config, selection, endpoint)
+    decoder.finish(result, target)
 }

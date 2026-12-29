@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -10,59 +9,49 @@ use protocol::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::dispatch::{can_start_tool, select_next_ready_index};
+use super::dispatch::select_next_ready_index;
 use super::modules::{ModuleInputs, SubagentInput, assemble};
 use super::{
     AgentConfig, AgentError, AgentEvent, PrefixCache, RequestContext, SessionHandles, SteeringInboxHandle,
 };
 use crate::session::{SessionStore, SessionWriter};
-use crate::tools::{BashTasks, FileReadTracker, ToolConcurrency};
+use crate::tests::TempDir;
+use crate::tools::ToolConcurrency;
 
-fn sample_classes() -> Vec<(&'static str, ToolConcurrency)> {
-    vec![
-        ("Parallel", ToolConcurrency::Parallel),
-        ("PathRead(a)", ToolConcurrency::PathRead("a".into())),
-        ("PathRead(b)", ToolConcurrency::PathRead("b".into())),
-        ("WorkspaceRead", ToolConcurrency::WorkspaceRead),
-        ("PathWrite(a)", ToolConcurrency::PathWrite("a".into())),
-        ("PathWrite(b)", ToolConcurrency::PathWrite("b".into())),
-        ("Serial", ToolConcurrency::Serial),
-        ("GlobalBarrier", ToolConcurrency::GlobalBarrier),
-    ]
-}
+#[test]
+fn can_start_tool_pairwise_compatibility_is_symmetric() {
+    use ToolConcurrency::{GlobalBarrier, Parallel, PathRead, PathWrite, Serial, WorkspaceRead};
 
-fn pairwise_compatible(a: &ToolConcurrency, b: &ToolConcurrency) -> bool {
-    match (a, b) {
-        (ToolConcurrency::GlobalBarrier, _) | (_, ToolConcurrency::GlobalBarrier) => false,
-        (ToolConcurrency::Parallel, _) | (_, ToolConcurrency::Parallel) => true,
-        (ToolConcurrency::Serial, ToolConcurrency::Serial) => false,
-        (ToolConcurrency::Serial, _) | (_, ToolConcurrency::Serial) => true,
-        (ToolConcurrency::PathWrite(pa), ToolConcurrency::PathWrite(pb)) => pa != pb,
-        (ToolConcurrency::PathWrite(pw), ToolConcurrency::PathRead(pr))
-        | (ToolConcurrency::PathRead(pr), ToolConcurrency::PathWrite(pw)) => pw != pr,
-        (ToolConcurrency::PathWrite(_), ToolConcurrency::WorkspaceRead)
-        | (ToolConcurrency::WorkspaceRead, ToolConcurrency::PathWrite(_)) => false,
-        (
-            ToolConcurrency::PathRead(_) | ToolConcurrency::WorkspaceRead,
-            ToolConcurrency::PathRead(_) | ToolConcurrency::WorkspaceRead,
-        ) => true,
-    }
-}
-
-#[tokio::test]
-async fn can_start_tool_pairwise_compatibility_is_symmetric() {
-    let dummy_id = tokio::spawn(async {}).id();
-    let classes = sample_classes();
-    for (name_a, class_a) in &classes {
-        for (name_b, class_b) in &classes {
-            let mut only_a = HashMap::new();
-            only_a.insert(dummy_id, ("i".into(), "c".into(), class_a.clone()));
-            let mut only_b = HashMap::new();
-            only_b.insert(dummy_id, ("i".into(), "c".into(), class_b.clone()));
-            let ab = can_start_tool(class_b, &only_a);
-            let ba = can_start_tool(class_a, &only_b);
-            assert_eq!(ab, ba, "can_start_tool must be symmetric for ({name_a}, {name_b}): {ab} != {ba}");
-            assert_eq!(ab, pairwise_compatible(class_a, class_b));
+    let read_a = PathRead("a".into());
+    let read_b = PathRead("b".into());
+    let write_a = PathWrite("a".into());
+    let write_b = PathWrite("b".into());
+    let classes = [
+        &Parallel,
+        &read_a,
+        &read_b,
+        &WorkspaceRead,
+        &write_a,
+        &write_b,
+        &Serial,
+        &GlobalBarrier,
+    ];
+    let conflicts: &[(&ToolConcurrency, &[&ToolConcurrency])] = &[
+        (&Parallel, &[&GlobalBarrier]),
+        (&read_a, &[&write_a, &GlobalBarrier]),
+        (&read_b, &[&write_b, &GlobalBarrier]),
+        (&WorkspaceRead, &[&write_a, &write_b, &GlobalBarrier]),
+        (&write_a, &[&read_a, &WorkspaceRead, &write_a, &GlobalBarrier]),
+        (&write_b, &[&read_b, &WorkspaceRead, &write_b, &GlobalBarrier]),
+        (&Serial, &[&Serial, &GlobalBarrier]),
+        (&GlobalBarrier, &classes),
+    ];
+    for &(active, blocked) in conflicts {
+        for candidate in classes {
+            let forward = select_next_ready_index([candidate], &[active]);
+            let reverse = select_next_ready_index([active], &[candidate]);
+            assert_eq!(forward, reverse, "asymmetric scheduling for {active:?} and {candidate:?}");
+            assert_eq!(forward, (!blocked.contains(&candidate)).then_some(0), "{active:?} vs {candidate:?}");
         }
     }
 }
@@ -83,20 +72,6 @@ fn out_of_order_scheduler_avoids_hol_blocking_while_preserving_causality() {
     assert_eq!(select_next_ready_index([&ws_read, &read_b], &[&write_a]), Some(1));
     assert_eq!(select_next_ready_index([&ws_read, &write_b], &[&write_a]), None);
     assert_eq!(select_next_ready_index([&barrier, &parallel], &[&read_a]), None);
-}
-
-pub(super) struct TempDir(PathBuf);
-impl TempDir {
-    pub(super) fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("singularity-agent-{tag}-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 #[test]
@@ -220,10 +195,18 @@ async fn subagent_defaults_are_visible_but_locked_overrides_do_not_reach_executi
         reasoning: Some("high".into()),
         ..parent.clone()
     };
-    let initial =
-        Delegation::load(home, &reasoning_parent, &["mcp:offline".into()], models, vec![], true).unwrap();
+    let initial = Delegation::load(
+        home,
+        &reasoning_parent,
+        &["mcp:offline".into()],
+        models,
+        vec!["usable".into(), "Authorization: Bearer id-secret".into()],
+        true,
+    )
+    .unwrap();
     let inherited = initial.resolve(&json!({"prompt":"task"})).unwrap();
     let schema = initial.schema();
+    assert!(schema.description.contains("usable") && !schema.description.contains("id-secret"));
     let fields = &schema.parameters_schema["properties"]["overrides"]["properties"];
     assert!(fields.get("model").is_some());
     assert!(fields.get("reasoning_effort").is_some());
@@ -333,18 +316,16 @@ pub(super) fn make_request_context(tmp: &TempDir) -> (RequestContext, Arc<Prefix
     let provider = ModelClient::new(&models, &selection).expect("build model client");
     let store = SessionStore::open(&home).expect("open session store");
     let session = store.create(&cwd, uuid::Uuid::now_v7(), selection, Vec::new()).expect("create session");
-    let writer = SessionWriter::new(session);
-    let prefix_cache = Arc::new(PrefixCache::default());
-    let handles = SessionHandles {
-        collaboration: Default::default(),
-        bash_tasks: BashTasks::new(writer.clone(), Arc::new(|_| {}), Arc::new(|_| {})),
-        session: writer,
+    let handles = SessionHandles::new(
+        SessionWriter::new(session),
         models,
-        mcp: Arc::new(McpManager::open(home.clone())),
-        prefix_cache: Arc::clone(&prefix_cache),
-        file_reads: Arc::new(FileReadTracker::default()),
-        steering_inbox: SteeringInboxHandle::default(),
-    };
+        Arc::new(McpManager::open(home.clone())),
+        app_core::ConfigEpoch::default(),
+        SteeringInboxHandle::default(),
+        super::Collaboration::default(),
+        |_| {},
+    );
+    let prefix_cache = Arc::clone(&handles.prefix_cache);
     let config = AgentConfig {
         instruction_home: home,
         disabled_modules: Vec::new(),
@@ -405,6 +386,15 @@ async fn ensure_prefix_reloads_when_invalidated_mid_load_and_only_emits_fresh_co
         .expect("cached ensure_prefix");
     assert!(Arc::ptr_eq(&loaded, &cached));
     assert_eq!(events.iter().filter(|event| matches!(event, AgentEvent::ContextLoaded { .. })).count(), 1);
+
+    let mut ctx = RequestContext::new(ctx.provider, ctx.config, ctx.handles);
+    events.clear();
+    let next = ctx.ensure_prefix(&mut |event| events.push(event), &cancel).await.expect("next turn");
+    assert!(Arc::ptr_eq(&loaded, &next));
+    assert!(matches!(
+        events.as_slice(),
+        [AgentEvent::ContextLoaded { generation: 1, context }] if !context.is_empty()
+    ));
 
     ctx.handles.models.remove_provider("local").expect("remove selected provider");
     assert!(matches!(

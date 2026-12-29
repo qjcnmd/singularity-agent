@@ -323,14 +323,7 @@ pub(super) fn resolve_inspector_cwd(store: &AppStore) -> Option<&str> {
     {
         return Some(&s.summary.cwd);
     }
-    let selected = store.active_workspace()?;
-    let sel_key = workspace_key(selected);
-    store
-        .workspaces()
-        .iter()
-        .find(|w| workspace_key(&w.root) == sel_key)
-        .map(|w| w.root.as_str())
-        .or(Some(selected))
+    store.selected_workspace().map(|w| w.root.as_str()).or_else(|| store.active_workspace())
 }
 
 pub fn has_right_rail_content(store: &AppStore) -> bool {

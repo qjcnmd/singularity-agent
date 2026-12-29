@@ -3,13 +3,12 @@ use rune::{Cursor, El, ScrollSpec, TextStyle, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::state::AppStore;
-use crate::state::workspace::workspace_key;
 use crate::theme::ThemeTokens;
 use crate::ui::primitives::{dialog_body_max_h, dialog_footer};
 
 use super::{
-    McpFormState, McpTransportKind, SettingsAction, SettingsUi, field_col, hline, lbl, primary_button,
-    secondary_button, settings_card, settings_error_retry, text_btn,
+    McpFormState, McpSave, McpTransportKind, SettingsAction, SettingsUi, field_col, hline, lbl,
+    primary_button, secondary_button, settings_card, settings_error_retry, text_btn,
 };
 
 use super::widgets::{area_field, chevron, dialog_shell, input_field, page_frame, tab_pill};
@@ -20,13 +19,8 @@ pub(crate) fn mcp_section_view<S: 'static>(
     ui: &SettingsUi,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
 ) -> El {
-    let servers = store
-        .active_workspace()
-        .and_then(|r| store.backend.mcp_servers.get(&Some(workspace_key(r))))
-        .or_else(|| store.backend.mcp_servers.get(&None))
-        .map_or(&[][..], Vec::as_slice);
     let mut rows = Vec::new();
-    for state in servers {
+    for state in store.visible_mcp_servers() {
         let srv = &state.server;
         let open = ui.mcp_expanded_id.as_deref() == Some(srv.server_id.as_str());
         let (tl, ep) = match &srv.transport {
@@ -101,9 +95,14 @@ pub(crate) fn mcp_section_view<S: 'static>(
                             .py(12.0)
                             .gap(10.0)
                             .child(lbl(error, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere())
-                            .child(secondary_button("重试连接", ui.mcp_busy, tokens, move |s| {
-                                ract(s, SettingsAction::ReconnectMcp(rid.clone()));
-                            })),
+                            .child(secondary_button(
+                                "重试连接",
+                                store.pending.mcp_pending(),
+                                tokens,
+                                move |s| {
+                                    ract(s, SettingsAction::ReconnectMcp(rid.clone()));
+                                },
+                            )),
                     ),
                 )
             }
@@ -156,7 +155,7 @@ pub(crate) fn mcp_section_view<S: 'static>(
             .child(lbl("添加 MCP", 13.5, 400.0, 18.0, tokens.accent_ink)),
     );
     let mut content = col().w_full().gap(12.0);
-    if let Some(ref err) = ui.mcp_error {
+    if let Some(err) = &ui.mcp_list_error {
         content = content.child(settings_error_retry(err, "重新读取", tokens, move |s| {
             on_action(s, SettingsAction::RetryLoadMcp);
         }));
@@ -171,7 +170,6 @@ pub(crate) fn mcp_section_view<S: 'static>(
 pub(crate) fn mcp_editor_dialog<S: 'static>(
     form: &McpFormState,
     busy: bool,
-    mutation_error: Option<&str>,
     enter_progress: f32,
     viewport_size: (f32, f32),
     tokens: &ThemeTokens,
@@ -277,7 +275,7 @@ pub(crate) fn mcp_editor_dialog<S: 'static>(
                 .grow(1.0),
             ),
     );
-    if let Some(err) = mutation_error {
+    if let McpSave::Error(err) = &form.save {
         f = f.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
     let form_max_h = dialog_body_max_h(viewport_size.1);

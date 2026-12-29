@@ -5,6 +5,8 @@ use protocol::ChangedFileStatus;
 fn path_and_tab_helpers_match_expected_behavior() {
     assert_eq!(workspace_relative_path("./src/lib.rs", "C:\\Repo"), Some("src/lib.rs".into()));
     assert_eq!(workspace_relative_path("../outside.rs", "C:/Repo"), None);
+    assert_eq!(workspace_relative_path(" ././src/../main.rs ", "C:/Repo"), None);
+    assert_eq!(workspace_relative_path("././src/main.rs", "C:/Repo").as_deref(), Some("src/main.rs"));
     assert_eq!(display_path("C:/Users/me/proj/a.rs", "C:/other", Some("C:/Users/me")), "~/proj/a.rs");
     assert_eq!(
         classify_markdown_href("https://example.com/a"),
@@ -12,6 +14,11 @@ fn path_and_tab_helpers_match_expected_behavior() {
     );
     assert_eq!(classify_markdown_href("javascript:alert(1)"), MarkdownLinkTarget::None);
     assert_eq!(classify_markdown_href("main.rs:12:4"), MarkdownLinkTarget::File("main.rs".into()));
+    assert_eq!(
+        classify_markdown_href("C:/路径/a.rs:2:10#L3"),
+        MarkdownLinkTarget::File("C:/路径/a.rs".into())
+    );
+    assert_eq!(classify_markdown_href("main.rs:12:4:3"), MarkdownLinkTarget::None);
 
     let mut tabs = FileTabState::default();
     assert!(tabs.open_file("src/a.rs", "C:/repo", None, None));
@@ -28,6 +35,13 @@ fn path_and_tab_helpers_match_expected_behavior() {
     assert!(tabs.close_workspace_changes(if cfg!(windows) { "c:\\repo" } else { "C:/repo" }));
     assert_eq!(tabs.tabs.len(), 1);
     assert!(tabs.active_tab().is_some_and(|t| !t.is_changes()));
+
+    tabs.open_subagent("parent", "one".into(), "审查".into());
+    let active = tabs.active_id.clone().unwrap();
+    assert!(tabs.open_file("src/b.rs", "C:/repo", None, None));
+    tabs.select(&active);
+    tabs.close_subagents();
+    assert!(matches!(tabs.active_tab(), Some(FileTab::File { path, .. }) if path == "src/b.rs"));
 }
 
 #[test]
@@ -36,16 +50,13 @@ fn changes_cache_respects_clear_seq_and_bounds() {
     let stale = cache.request_files("C:/repo", false).unwrap();
     let ws_alt = if cfg!(windows) { "c:\\repo" } else { "C:/repo" };
     cache.clear(Some("C:/repo"));
-    assert!(!cache.finish_files(
-        ws_alt,
-        stale,
-        Some(vec![ChangedFile {
-            path: "a.rs".into(),
-            added: 1,
-            deleted: 0,
-            status: ChangedFileStatus::Modified,
-        }]),
-    ));
+    let file = ChangedFile {
+        path: "a.rs".into(),
+        added: 1,
+        deleted: 0,
+        status: ChangedFileStatus::Modified,
+    };
+    assert!(!cache.finish_files(ws_alt, stale, Some(vec![file.clone()])));
     let first = cache.request_files(ws_alt, false).unwrap();
     assert_eq!(cache.request_files("C:/repo", false), None);
     let forced = cache.request_files(ws_alt, true).unwrap();
@@ -56,12 +67,17 @@ fn changes_cache_respects_clear_seq_and_bounds() {
     assert!(cache.finish_files(ws_alt, fresh, Some(Vec::new())));
     assert_eq!(cache.request_files(ws_alt, false), None);
     assert!(cache.latest_changed_files("C:/repo").is_some());
+    assert!(cache.file_candidates("C:/repo", "a").is_empty());
+    let refresh = cache.request_files(ws_alt, true).unwrap();
+    assert!(cache.finish_files(ws_alt, refresh, Some(vec![file])));
+    assert_eq!(cache.file_candidates("C:/repo", "a"), ["a.rs"]);
+    assert!(cache.file_candidates("C:/repo", "b").is_empty());
 }
 
 #[test]
 fn finish_diff_survives_newer_changed_files_seq_but_respects_clear_and_per_path_seq() {
     let mut cache = WorkspaceChangesCache::default();
-    let diff_seq = cache.request_diff("C:/repo", "readme.md", false).unwrap();
+    let diff_seq = cache.request_diff("C:/repo", "readme.md", DiffRequest::Explicit).unwrap();
     let files_seq = cache.request_files("C:/repo", false).unwrap();
     assert!(cache.finish_files("C:/repo", files_seq, Some(Vec::new())));
     let sample = SessionFileDiffResult {
@@ -71,8 +87,8 @@ fn finish_diff_survives_newer_changed_files_seq_but_respects_clear_and_per_path_
     assert!(cache.finish_diff("C:/repo", "readme.md", diff_seq, Ok(sample.clone())));
     assert!(cache.cached_diff("C:/repo", "readme.md").is_some());
 
-    let older_seq = cache.request_diff("C:/repo", "readme.md", true).unwrap();
-    let newer_seq = cache.request_diff("C:/repo", "readme.md", true).unwrap();
+    let older_seq = cache.request_diff("C:/repo", "readme.md", DiffRequest::Refresh).unwrap();
+    let newer_seq = cache.request_diff("C:/repo", "readme.md", DiffRequest::Refresh).unwrap();
     assert!(!cache.finish_diff("C:/repo", "readme.md", older_seq, Err("late".into())));
     assert!(cache.diff_error("C:/repo", "readme.md").is_none());
     let newer = SessionFileDiffResult {
@@ -83,11 +99,13 @@ fn finish_diff_survives_newer_changed_files_seq_but_respects_clear_and_per_path_
     assert!(!cache.finish_diff("C:/repo", "readme.md", older_seq, Ok(sample.clone())));
     assert!(cache.cached_diff("C:/repo", "readme.md").unwrap().output.contains("# newer"));
 
-    let failed = cache.request_diff("C:/repo", "readme.md", true).unwrap();
+    let failed = cache.request_diff("C:/repo", "readme.md", DiffRequest::Refresh).unwrap();
     assert!(cache.finish_diff("C:/repo", "readme.md", failed, Err("unavailable".into())));
     assert!(cache.cached_diff("C:/repo", "readme.md").is_none());
     assert_eq!(cache.diff_error("C:/repo", "readme.md"), Some("unavailable"));
-    let stale_seq = cache.request_diff("C:/repo", "readme.md", false).unwrap();
+    assert_eq!(cache.request_diff("C:/repo", "readme.md", DiffRequest::Automatic), None);
+    let stale_seq = cache.request_diff("C:/repo", "readme.md", DiffRequest::Explicit).unwrap();
+    assert_eq!(cache.request_diff("C:/repo", "readme.md", DiffRequest::Explicit), None);
     assert!(cache.diff_error("C:/repo", "readme.md").is_none());
     cache.clear(Some("C:/repo"));
     assert!(!cache.finish_diff("C:/repo", "readme.md", stale_seq, Ok(sample)));
@@ -165,7 +183,7 @@ fn diff_cache_enforces_byte_budget_and_trims_cold_workspaces() {
         ("d.rs", "C:/ws2"),
     ] {
         cache.set_expanded(ws, idx, true);
-        let seq = cache.request_diff(ws, idx, false).unwrap();
+        let seq = cache.request_diff(ws, idx, DiffRequest::Explicit).unwrap();
         assert!(cache.finish_diff(
             ws,
             idx,
@@ -180,7 +198,7 @@ fn diff_cache_enforces_byte_budget_and_trims_cold_workspaces() {
     assert_eq!(cache.expanded_paths("C:/ws1").unwrap(), &BTreeSet::from(["c.rs".to_owned()]));
     assert!(cache.cached_diff("C:/ws2", "d.rs").is_some());
 
-    let seq_e = cache.request_diff("C:/ws1", "e.rs", false).unwrap();
+    let seq_e = cache.request_diff("C:/ws1", "e.rs", DiffRequest::Explicit).unwrap();
     assert!(cache.finish_diff(
         "C:/ws1",
         "e.rs",

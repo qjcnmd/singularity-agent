@@ -108,34 +108,40 @@ impl UserInput {
     }
 
     pub fn into_rewind_message(self) -> crate::session::RewindMessage {
-        let (message, display) = self.message();
-        crate::session::RewindMessage { message, display, images: self.images }
+        let (message, display, images) = self.message();
+        crate::session::RewindMessage { message, display, images }
     }
 
-    pub(crate) fn message(&self) -> (model::Message, Option<crate::session::MessageDisplay>) {
-        let model_text = self.model_text();
-        let display_text = (model_text != self.text).then(|| self.text.clone());
+    pub(super) fn message(
+        self,
+    ) -> (model::Message, Option<crate::session::MessageDisplay>, Vec<crate::image::InputImage>) {
         let skills = self.skill_references();
+        let (model_text, display_text) = if self.annotations.is_empty() && self.files.is_empty() {
+            (self.text, None)
+        } else {
+            let text = self.model_text();
+            let display = (text != self.text).then_some(self.text);
+            (text, display)
+        };
         let display = (display_text.is_some()
             || !self.files.is_empty()
             || !self.annotations.is_empty()
             || !skills.is_empty())
-        .then(|| crate::session::MessageDisplay::User {
+        .then_some(crate::session::MessageDisplay::User {
             display_text,
-            files: self.files.clone(),
-            annotations: self.annotations.clone(),
+            files: self.files,
+            annotations: self.annotations,
             skills,
         });
-        let mut content = vec![model::ContentBlock::text(model_text)];
-        content.extend(self.skills.iter().map(|skill| {
-            model::ContentBlock::injected_skill(
-                skill.content.clone(),
-                skill.name.clone(),
-                Some(skill.path.clone()),
-            )
-        }));
+        let mut content = Vec::with_capacity(1 + self.skills.len() + self.images.len());
+        content.push(model::ContentBlock::text(model_text));
+        content.extend(
+            self.skills.into_iter().map(|skill| {
+                model::ContentBlock::injected_skill(skill.content, skill.name, Some(skill.path))
+            }),
+        );
         content.extend(self.images.iter().map(|image| model::ContentBlock::Image(image.attachment.clone())));
-        (model::Message::User { content }, display)
+        (model::Message::User { content }, display, self.images)
     }
 
     fn model_text(&self) -> String {
@@ -204,7 +210,12 @@ fn load_selected_skills<'a>(
     cwd: &std::path::Path,
     home: &std::path::Path,
 ) -> Result<Vec<LoadedSkill>, String> {
-    let references: Vec<&str> = texts.into_iter().flat_map(extract_skill_references).collect();
+    let references: Vec<_> = texts
+        .into_iter()
+        .flat_map(app_core::skills::slash_tokens)
+        .map(|token| &token[1..])
+        .filter(|name| !name.is_empty())
+        .collect();
     if references.is_empty() {
         return Ok(Vec::new());
     }
@@ -229,112 +240,6 @@ fn load_selected_skills<'a>(
         }
     }
     Ok(loaded)
-}
-
-pub(crate) fn extract_skill_references(text: &str) -> Vec<&str> {
-    let mut references = Vec::new();
-    let mut fence: Option<(u8, usize)> = None;
-    for line in text.lines() {
-        if let Some((marker, count)) = fence {
-            if is_closing_fence(line, marker, count) {
-                fence = None;
-            }
-            continue;
-        }
-        if let Some(opening) = opening_fence(line) {
-            fence = Some(opening);
-            continue;
-        }
-        scan_line_outside_inline_code(line, &mut references);
-    }
-    references
-}
-
-fn opening_fence(line: &str) -> Option<(u8, usize)> {
-    let trimmed = line.trim_start_matches([' ', '\t']);
-    let first = *trimmed.as_bytes().first()?;
-    if first != b'`' && first != b'~' {
-        return None;
-    }
-    let count = trimmed.bytes().take_while(|&b| b == first).count();
-    if count < 3 {
-        return None;
-    }
-    if first == b'`' && trimmed[count..].contains('`') {
-        return None;
-    }
-    Some((first, count))
-}
-
-fn is_closing_fence(line: &str, marker: u8, min_count: usize) -> bool {
-    let trimmed = line.trim_start_matches([' ', '\t']);
-    let count = trimmed.bytes().take_while(|&b| b == marker).count();
-    count >= min_count && trimmed[count..].trim().is_empty()
-}
-
-fn scan_line_outside_inline_code<'a>(line: &'a str, out: &mut Vec<&'a str>) {
-    let bytes = line.as_bytes();
-    let mut pos = 0usize;
-    let mut seg_start = 0usize;
-    while pos < bytes.len() {
-        if bytes[pos] != b'`' {
-            pos += 1;
-            continue;
-        }
-        let ticks = bytes[pos..].iter().take_while(|&&b| b == b'`').count();
-        let search_from = pos + ticks;
-        if let Some(close_end) = find_closing_backticks(bytes, search_from, ticks) {
-            collect_whitespace_skill_tokens(&line[seg_start..pos], seg_start > 0, true, out);
-            pos = close_end;
-            seg_start = pos;
-        } else {
-            pos = search_from;
-        }
-    }
-    collect_whitespace_skill_tokens(&line[seg_start..], seg_start > 0, false, out);
-}
-
-fn find_closing_backticks(bytes: &[u8], start: usize, ticks: usize) -> Option<usize> {
-    let mut pos = start;
-    while pos < bytes.len() {
-        if bytes[pos] != b'`' {
-            pos += 1;
-            continue;
-        }
-        let run = bytes[pos..].iter().take_while(|&&b| b == b'`').count();
-        if run == ticks {
-            return Some(pos + run);
-        }
-        pos += run;
-    }
-    None
-}
-
-fn collect_whitespace_skill_tokens<'a>(
-    segment: &'a str,
-    attached_left: bool,
-    attached_right: bool,
-    out: &mut Vec<&'a str>,
-) {
-    if segment.is_empty() {
-        return;
-    }
-    let skip_first = attached_left && segment.chars().next().is_some_and(|ch| !ch.is_whitespace());
-    let skip_last = attached_right && segment.chars().next_back().is_some_and(|ch| !ch.is_whitespace());
-    let mut words = segment.split_whitespace().peekable();
-    let mut is_first = true;
-    while let Some(word) = words.next() {
-        let is_last = words.peek().is_none();
-        let skip = (skip_first && is_first) || (skip_last && is_last);
-        is_first = false;
-        if !skip
-            && let Some(name) = word.strip_prefix('/')
-            && !name.is_empty()
-            && !name.contains(['/', '\\'])
-        {
-            out.push(name);
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

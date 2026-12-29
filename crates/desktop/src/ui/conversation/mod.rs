@@ -183,7 +183,7 @@ impl ConversationUi {
         let dt = clamp_dt_f32(dt_sec);
         self.anim_time_sec = (self.anim_time_sec + dt) % 600.0;
         self.thinking_flow.tick(
-            &detail.timeline,
+            detail.timeline(),
             &self.expanded_keys,
             dt,
             crate::theme::block_font_size(store.backend.prefs.message_font_size),

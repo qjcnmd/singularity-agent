@@ -1,19 +1,21 @@
 use std::time::Instant;
 
 use protocol::{
-    MessageAnnotation, MessageInput, ModelSelection, SessionRewindParams, SessionStartParams,
-    SessionTextParams, UserQuestionAnswer,
+    MessageInput, ModelSelection, SessionRewindParams, SessionStartParams, SessionTextParams,
+    UserQuestionAnswer,
 };
 
 use crate::bridge::Bridge;
 use crate::state::annotations::{DraftAnnotation, active_message_annotations};
-use crate::state::copy::{SELECT_MODEL_FIRST, UNKNOWN_ERROR_MESSAGE};
+use crate::state::copy::{SELECT_MODEL_FIRST, display_error};
 use crate::state::drafts::Draft;
+use crate::state::execution::SessionContext;
+use crate::state::pending::ReadStatus;
 use crate::state::prefs::{
     AccentId, ModelPickerStyle, ThemeMode, ViewportAnchor, clamp_file_panel_width, clamp_sidebar_width,
     normalize_message_font_size,
 };
-use crate::state::workspace::{FileTab, workspace_key};
+use crate::state::workspace::{DiffRequest, FileTab, SkillDetail, workspace_doc_key, workspace_key};
 use crate::state::{AppStore, LoadStatus, PendingAction, ToastMessage};
 
 impl AppStore {
@@ -98,58 +100,41 @@ impl AppStore {
         if !self.submission_state().can_submit {
             return false;
         }
-        let (Some(workspace_root), Some(key)) =
-            (self.backend.prefs.selected_workspace_root.clone(), self.draft_key().map(str::to_owned))
-        else {
-            return false;
-        };
-        let session_id = self.backend.prefs.selected_session_id.clone();
-        let selection = self.model_selection();
-        let pending = PendingAction::SubmitSession(session_id.clone());
-        let origin = pending.origin();
-        if !self.begin_pending(pending.clone()) {
-            return false;
-        }
         self.set_viewport_anchor(ViewportAnchor::Following, now);
-        let draft = self.ui.drafts.remove(&key).expect("submittable draft");
-        self.pending.in_flight_submits.insert(origin.clone(), (key, draft.clone()));
-        match session_id {
-            None => {
-                let Some(selection) = selection else {
-                    self.finish_pending(&pending);
-                    self.restore_failed_submit(&origin);
-                    self.push_toast(SELECT_MODEL_FIRST);
-                    return false;
-                };
-                bridge.start_session(
-                    SessionStartParams {
-                        workspace_root,
-                        selection,
-                        input: MessageInput {
-                            text: draft.text,
-                            images: draft.images,
-                            files: draft.files,
-                            annotations: active_message_annotations(&draft.annotations),
-                        },
-                        disabled_modules: self.backend.prefs.disabled_modules.clone(),
-                    },
-                    self.pending.selection_request,
-                );
-            }
-            Some(id) => {
-                let annotations: Vec<MessageAnnotation> = active_message_annotations(&draft.annotations);
-                bridge.submit_session(SessionTextParams {
-                    session_id: id,
-                    message: MessageInput {
-                        text: draft.text,
-                        images: draft.images,
-                        files: draft.files,
-                        annotations,
-                    },
-                });
-            }
+        if let Some(session_id) = self.backend.prefs.selected_session_id.clone() {
+            let message = self.take_submission(&session_id);
+            bridge.submit_session(SessionTextParams { session_id, message });
+        } else {
+            let Some(selection) = self.model_selection().cloned() else {
+                self.push_toast(SELECT_MODEL_FIRST);
+                return false;
+            };
+            let Some(workspace_root) = self.backend.prefs.selected_workspace_root.clone() else {
+                return false;
+            };
+            bridge.start_session(
+                SessionStartParams {
+                    workspace_root,
+                    selection,
+                    input: self.take_submission(super::NEW_TASK_DRAFT),
+                    disabled_modules: self.backend.prefs.disabled_modules.clone(),
+                },
+                self.pending.selection_request,
+            );
         }
         true
+    }
+
+    fn take_submission(&mut self, key: &str) -> MessageInput {
+        let draft = self.ui.drafts.remove(key).expect("submittable draft");
+        let message = MessageInput {
+            text: draft.text.clone(),
+            images: draft.images.iter().map(|image| image.upload().as_ref().clone()).collect(),
+            files: draft.files.clone(),
+            annotations: active_message_annotations(&draft.annotations),
+        };
+        self.pending.in_flight_submits.insert(key.to_owned(), draft);
+        message
     }
 
     pub(crate) fn edit_draft(&mut self, f: impl FnOnce(&mut Draft)) {
@@ -205,31 +190,26 @@ impl AppStore {
     }
 
     pub(crate) fn sync_subagent_detail(&mut self, bridge: &Bridge) {
-        let target = self.backend.file_tabs.active_tab().and_then(|tab| match tab {
-            FileTab::Subagent { agent_id, .. } if !self.backend.file_panel_hidden => Some(agent_id),
-            _ => None,
-        });
         let Some(view) = self.backend.sync.session.as_mut() else {
             bridge.stop_subagent_reader();
             return;
         };
-        let Some(id) = target.filter(|id| view.subagents.iter().any(|a| &a.agent_id == *id)) else {
+        let target = match self.backend.file_tabs.active_tab() {
+            Some(FileTab::Subagent { agent_id, .. }) if !self.backend.file_panel_hidden => Some(agent_id),
+            _ => None,
+        };
+        let Some(agent_id) = target.filter(|id| view.subagents.iter().any(|a| &a.agent_id == *id)) else {
             view.subagent_detail = None;
             bridge.stop_subagent_reader();
             return;
         };
-        if view.subagent_detail.as_ref().is_none_or(|d| &d.agent_id != id) {
-            view.subagent_detail = Some(super::execution::SubagentDetail {
-                agent_id: id.clone(),
-                ..Default::default()
-            });
-        }
-        if let Some(detail) = &mut view.subagent_detail
-            && detail.seq.is_none()
-        {
+        let detail = &mut view.subagent_detail;
+        detail.take_if(|d| &d.agent_id != agent_id);
+        let detail = detail.get_or_insert_with(|| super::execution::SubagentDetail::new(agent_id.clone()));
+        if detail.seq.is_none() {
             let seq = bridge.next_request_id();
             detail.seq = Some(seq);
-            bridge.read_subagent(view.summary.thread_id.clone(), detail.agent_id.clone(), seq);
+            bridge.read_subagent(view.summary.thread_id.clone(), agent_id.clone(), seq);
         }
     }
 
@@ -372,8 +352,96 @@ impl AppStore {
         self.ui.prefs_debouncer.schedule(now);
     }
 
+    pub(crate) fn ensure_session_context(&mut self, bridge: &Bridge) {
+        if self.status_panel_open()
+            && let Some(session) = self.backend.sync.session.as_mut()
+            && session.runtime.phase == protocol::SessionPhase::Idle
+            && session.context == SessionContext::Missing
+        {
+            let request_id = bridge.next_request_id();
+            session.context = SessionContext::Loading(request_id);
+            bridge.inspect_session_context(session.summary.thread_id.clone(), request_id);
+        }
+    }
+
+    pub(crate) fn ensure_workspace_data(&mut self, bridge: &Bridge) {
+        let Some(ws) = self.active_workspace().map(str::to_owned) else {
+            return;
+        };
+        let key = workspace_key(&ws);
+        if (self.status_panel_open() || self.active_session_id().is_none())
+            && !self.pending.context_previews.contains_key(&key)
+            && !self.backend.context_preview.contains_key(&key)
+        {
+            self.request_context_preview(&ws, Some(bridge));
+        }
+        let stale = self.update_changes_version(key);
+        self.backend.workspace_changes.load_files(bridge, &ws, stale);
+    }
+
+    pub(crate) fn ensure_file_tab(&mut self, bridge: &Bridge) {
+        let Some(tab) = self.backend.file_tabs.active_tab() else {
+            return;
+        };
+        match tab {
+            FileTab::Subagent { .. } => {}
+            FileTab::Changes { cwd, focus_path, .. } => {
+                let changes = &mut self.backend.workspace_changes;
+                changes.load_files(bridge, cwd, false);
+                if let Some(path) = focus_path {
+                    changes.set_expanded(cwd, path, true);
+                    changes.load_diff(bridge, cwd, path, DiffRequest::Automatic);
+                }
+            }
+            FileTab::File { cwd, path, .. } => {
+                let key = workspace_doc_key(cwd, path);
+                if !self.backend.open_documents.contains_key(&key)
+                    && !self.pending.file_reads.contains_key(&key)
+                {
+                    self.read_document(bridge, cwd.clone(), path.clone());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn read_document(&mut self, bridge: &Bridge, cwd: String, path: String) {
+        let seq = bridge.next_request_id();
+        self.pending.file_reads.insert(workspace_doc_key(&cwd, &path), ReadStatus::Loading(seq));
+        bridge.read_text_file(cwd, path, seq);
+    }
+
+    pub(crate) fn select_skill(&mut self, skill: Option<protocol::SkillMetadata>) {
+        if let Some(skill) = self.ui.selected_skill.take() {
+            let key = (skill.workspace, skill.path);
+            if matches!(self.pending.file_reads.get(&key), Some(ReadStatus::Loading(_)))
+                && !self.backend.file_tabs.has_document(&key)
+            {
+                self.pending.file_reads.remove(&key);
+            }
+        }
+        if let Some((skill, root)) = skill.zip(self.settings_workspace()) {
+            let (workspace, path) = workspace_doc_key(root, &skill.path);
+            self.ui.selected_skill = Some(SkillDetail { workspace, path, name: skill.name });
+        }
+    }
+
+    pub(crate) fn close_file_tab(&mut self, id: &str) {
+        let tabs = &mut self.backend.file_tabs;
+        let document = tabs.tab(id).and_then(FileTab::document_key);
+        tabs.close(id);
+        if tabs.tabs.is_empty() {
+            self.backend.file_panel_hidden = true;
+        }
+        let Some(key) = document else { return };
+        let skill = self.ui.selected_skill.as_ref();
+        if !tabs.has_document(&key) && skill.is_none_or(|s| s.workspace != key.0 || s.path != key.1) {
+            self.backend.open_documents.remove(&key);
+            self.pending.file_reads.remove(&key);
+        }
+    }
+
     pub fn open_file_tab(&mut self, path: &str, cwd: &str, title: Option<&str>) {
-        let user_home = self.backend.sync.bootstrap.as_ref().and_then(|b| b.user_home.as_deref());
+        let user_home = self.backend.sync.user_home();
         if self.backend.file_tabs.open_file(path, cwd, user_home, title) {
             self.backend.file_panel_hidden = false;
             self.ui.settings_modal_open = false;
@@ -387,29 +455,16 @@ impl AppStore {
     }
 
     pub fn push_toast(&mut self, message: impl Into<String>) {
-        let msg = message.into();
-        let display = if msg.is_empty() {
-            UNKNOWN_ERROR_MESSAGE.to_owned()
-        } else {
-            msg
-        };
         let id = self.ui.next_toast_id;
         self.ui.next_toast_id += 1;
-        self.ui.toasts.push(ToastMessage { id, message: display });
+        self.ui.toasts.push(ToastMessage {
+            id,
+            message: display_error(message.into()),
+        });
     }
 
     pub fn dismiss_toast(&mut self, id: u64) {
         self.ui.toasts.retain(|t| t.id != id);
-    }
-
-    pub fn report_error(&mut self, message: impl Into<String>, origin: String) {
-        let msg = message.into();
-        let display = if msg.is_empty() {
-            UNKNOWN_ERROR_MESSAGE.to_owned()
-        } else {
-            msg
-        };
-        self.pending.action_errors.insert(origin, display);
     }
 
     fn next_rpc_seq(&mut self) -> u64 {
@@ -417,37 +472,50 @@ impl AppStore {
         self.pending.rpc_seq
     }
 
-    pub fn begin_context_preview(&mut self, workspace_root: &str) -> u64 {
+    pub(crate) fn request_context_preview(&mut self, root: &str, bridge: Option<&Bridge>) -> u64 {
         let seq = self.next_rpc_seq();
-        self.pending.context_preview_req_seq.insert(workspace_key(workspace_root), seq);
+        self.pending.context_previews.insert(workspace_key(root), ReadStatus::Loading(seq));
+        if let Some(bridge) = bridge {
+            bridge.context_preview(root.to_owned(), seq);
+        }
         seq
     }
 
     pub fn refresh_context_preview(&mut self, bridge: Option<&Bridge>) {
         let Some(ws) = self.active_workspace().map(str::to_owned) else {
             self.backend.context_preview.clear();
-            self.pending.context_preview_req_seq.clear();
-            self.pending.context_preview_errors.clear();
+            self.pending.context_previews.clear();
             return;
         };
-        let ws_key = workspace_key(&ws);
-        self.backend.context_preview.retain(|k, _| k == &ws_key);
-        self.pending.context_preview_errors.remove(&ws_key);
-        if let Some(b) = bridge {
-            let seq = self.begin_context_preview(&ws);
-            b.context_preview(ws, seq);
+        let key = workspace_key(&ws);
+        self.backend.context_preview.retain(|k, _| k == &key);
+        if bridge.is_some() {
+            self.request_context_preview(&ws, bridge);
+        } else if matches!(self.pending.context_previews.get(&key), Some(ReadStatus::Failed(_))) {
+            self.pending.context_previews.remove(&key);
         }
     }
 
-    pub fn begin_discover_models(&mut self) -> u64 {
+    pub(crate) fn discover_models(
+        &mut self,
+        provider_id: &str,
+        protocol: protocol::ProviderApiProtocol,
+        base_url: &str,
+        api_key: Option<String>,
+        bridge: Option<&Bridge>,
+    ) {
         let seq = self.next_rpc_seq();
-        self.pending.discover_models_req_seq = seq;
-        self.pending.discovered_models_result = None;
-        seq
-    }
-
-    pub fn cancel_discover_models(&mut self) {
-        let _ = self.begin_discover_models();
+        self.pending.discovery = Some(super::pending::ModelDiscovery {
+            seq,
+            provider_id: provider_id.to_owned(),
+            protocol,
+            base_url: base_url.to_owned(),
+            api_key_hash: super::content_hash(api_key.as_deref().unwrap_or_default()),
+            result: None,
+        });
+        if let Some(bridge) = bridge {
+            bridge.discover_models(provider_id.to_owned(), protocol, base_url.to_owned(), api_key, seq);
+        }
     }
 
     pub(crate) fn sync_subagent_settings(
@@ -488,20 +556,10 @@ impl AppStore {
 
     pub fn record_workspace_removal(&mut self, root: &str) {
         let key = workspace_key(root);
-        let ids: Vec<String> =
-            self.sessions_for_workspace(root).iter().map(|s| s.thread_id.clone()).collect();
-        if !ids.is_empty() {
-            self.record_removed_ws_sessions(key, ids);
-        }
-    }
-
-    pub(super) fn record_removed_ws_sessions(&mut self, key: String, ids: Vec<String>) {
-        if self.ui.recently_removed_ws_sessions.len() >= crate::state::MAX_REMOVED_WS_SNAPSHOTS
-            && !self.ui.recently_removed_ws_sessions.contains_key(&key)
-            && let Some(oldest) = self.ui.recently_removed_ws_sessions.keys().next().cloned()
+        if let Some(sessions) =
+            self.backend.sync.bootstrap.as_ref().and_then(|b| b.sessions_by_workspace.get(&key))
         {
-            self.ui.recently_removed_ws_sessions.remove(&oldest);
+            self.pending.record_workspace_removal(&key, sessions);
         }
-        self.ui.recently_removed_ws_sessions.insert(key, ids);
     }
 }

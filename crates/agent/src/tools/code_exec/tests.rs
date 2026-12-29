@@ -1,45 +1,22 @@
 use std::fmt::Write as _;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use protocol::{BuiltinToolName, ModelSelection};
+use protocol::BuiltinToolName;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::session::{SessionStore, SessionWriter};
+use crate::session::SessionWriter;
+use crate::tests::{TempDir, new_test_session};
 use crate::tools::{
     BashTasks, DispatchedTool, FileReadTracker, ToolContext, ToolRegistrySnapshot, WorkerTool,
 };
 
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("singularity-code-exec-{tag}-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn make_env(tag: &str) -> (TempDir, ToolRegistrySnapshot, ToolContext) {
-    let tmp = TempDir::new(tag);
-    let home = tmp.0.join("home");
-    let ws = tmp.0.join("ws");
+    let (tmp, _store, _id, session) = new_test_session(tag, "p", "m");
+    let ws = session.data().cwd().to_owned();
     let out = tmp.0.join("out");
-    std::fs::create_dir_all(&ws).expect("ws");
     std::fs::create_dir_all(&out).expect("out");
-    let store = SessionStore::open(&home).expect("open store");
-    let sel = ModelSelection {
-        provider: "p".into(),
-        model: "m".into(),
-        reasoning: None,
-    };
-    let session = store.create(&ws, uuid::Uuid::now_v7(), sel, Vec::new()).expect("create session");
     let writer = SessionWriter::new(session);
     let mut reg = ToolRegistrySnapshot::default();
     for tool in [

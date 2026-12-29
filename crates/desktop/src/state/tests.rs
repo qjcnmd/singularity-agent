@@ -17,13 +17,12 @@ use crate::state::drafts::{
     Draft, DraftStore, InputTriggerKind, SkillTextSegment, decode_data_url, encode_data_url,
     filter_file_candidates, filter_skill_candidates, input_trigger, tokenize_skill_message,
 };
+use crate::state::pending::ReadStatus;
 use crate::state::prefs::ViewportAnchor;
 use crate::state::sync::{LiveSessionState, accept_session_read};
 use crate::state::todo_view::{TodoProgress, todo_progress, todo_summary};
 use crate::state::workspace::workspace_key;
-use crate::state::{
-    AppStore, LoadStatus, TimelineItem, build_timeline, origin_session, summarize_activity, timeline,
-};
+use crate::state::{AppStore, LoadStatus, TimelineItem, build_timeline, summarize_activity, timeline};
 
 pub(crate) const TEST_WORKSPACE_ROOT: &str = "C:/demo/singularity";
 pub(crate) const TEST_SESSION_ID: &str = "test-session-1";
@@ -129,8 +128,8 @@ fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
             }),
         },
     }));
-    store.apply_stream_frame(StreamEnvelope {
-        revision: start_rev + 2,
+    let delta = |step, thinking, text: &str| StreamEnvelope {
+        revision: start_rev + step,
         event: StreamEvent::TurnEvent {
             session_id: TEST_SESSION_ID.into(),
             payload: Box::new(TurnEventEnvelope {
@@ -138,28 +137,18 @@ fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
                 phase: SessionPhase::Running,
                 event: TurnEvent::TextDelta {
                     item_id: "a2".into(),
-                    thinking: false,
-                    delta: "你好".into(),
+                    thinking,
+                    delta: text.into(),
                 },
             }),
         },
-    });
-    store.apply_stream_frame(StreamEnvelope {
-        revision: start_rev + 3,
-        event: StreamEvent::TurnEvent {
-            session_id: TEST_SESSION_ID.into(),
-            payload: Box::new(TurnEventEnvelope {
-                turn_id: Some("turn-2".into()),
-                phase: SessionPhase::Running,
-                event: TurnEvent::TextDelta {
-                    item_id: "a2".into(),
-                    thinking: false,
-                    delta: "，世界".into(),
-                },
-            }),
-        },
-    });
+    };
+    assert!(store.apply_stream_frame(delta(2, false, "你好")));
+    assert!(!store.apply_stream_frame(delta(3, false, "，世界")));
+    assert!(!store.apply_stream_frame(delta(3, false, "重复")));
+    assert_eq!(store.backend.sync.revision, start_rev + 1);
     assert!(store.flush_pending_delta());
+    assert_eq!(store.backend.sync.revision, start_rev + 3);
     let text = store
         .backend
         .sync
@@ -173,27 +162,17 @@ fn stream_delta_coalesces_and_bootstrap_error_freezes_stream() {
         });
     assert_eq!(text, Some("你好，世界"));
 
+    assert!(store.apply_stream_frame(delta(4, true, "思考")));
+    assert!(store.apply_stream_frame(delta(5, false, "正文")));
+    assert_eq!(store.backend.sync.revision, start_rev + 4);
+
     store.apply_stream_frame(StreamEnvelope {
-        revision: start_rev + 4,
+        revision: start_rev + 6,
         event: StreamEvent::AppReadFailed { error: RpcError::new("disk read failed") },
     });
     assert!(store.pending.bootstrap_load.is_error());
     let rev_before_freeze = store.backend.sync.revision;
-    assert!(!store.apply_stream_frame(StreamEnvelope {
-        revision: start_rev + 10,
-        event: StreamEvent::TurnEvent {
-            session_id: TEST_SESSION_ID.into(),
-            payload: Box::new(TurnEventEnvelope {
-                turn_id: Some("turn-2".into()),
-                phase: SessionPhase::Running,
-                event: TurnEvent::TextDelta {
-                    item_id: "a2".into(),
-                    thinking: false,
-                    delta: "SHOULD_NOT_APPLY".into(),
-                },
-            }),
-        },
-    }));
+    assert!(!store.apply_stream_frame(delta(10, false, "SHOULD_NOT_APPLY")));
     assert_eq!(store.backend.sync.revision, rev_before_freeze);
 }
 
@@ -210,7 +189,7 @@ fn draft_attachments_stay_with_their_session_until_removal() {
 
     let draft = Draft {
         text: "修复渲染".into(),
-        images: vec![img],
+        images: vec![img.into()],
         files: vec!["src/main.rs".into()],
         annotations: vec![DraftAnnotation::new("m1", "正文", "批注", 0, 2, "", "")],
     };
@@ -219,6 +198,9 @@ fn draft_attachments_stay_with_their_session_until_removal() {
     store.edit("s2", |other| other.text = "second".into());
     assert!(store.accepts_attachment(&target));
     assert_eq!(store.get("s1"), &draft);
+    let stored = &store.get("s1").images[0];
+    assert_eq!(stored.hash(), super::content_hash(&stored.upload().data_url));
+    assert!(Arc::ptr_eq(stored.upload(), draft.images[0].upload()));
     assert_eq!(store.remove("s1"), Some(draft));
     assert!(!store.get("s1").has_content());
     assert_eq!(store.get("s2").text, "second");
@@ -491,13 +473,15 @@ fn skill_and_file_input_candidate_filtering_and_tokenizer() {
     assert_eq!(skill_hits.len(), 1);
     assert_eq!(skill_hits[0].name, "rust-conventions");
 
-    let files = vec![
-        "crates/desktop/src/bridge.rs".into(),
-        "crates/desktop/src/state/mod.rs".into(),
-        "README.md".into(),
+    let files = [
+        "crates/desktop/src/bridge.rs",
+        "crates/desktop/src/state/mod.rs",
+        "README.md",
     ];
-    let file_hits = filter_file_candidates(&files, "bridge");
-    assert_eq!(file_hits, vec!["crates/desktop/src/bridge.rs"]);
+    let hits = filter_file_candidates(files.into_iter(), "bridge");
+    assert_eq!(hits.iter().map(|&i| files[i]).collect::<Vec<_>>(), vec!["crates/desktop/src/bridge.rs"]);
+    let paths = ["bridge/x.rs", "myBridge.rs", "Bridge.rs"];
+    assert_eq!(filter_file_candidates(paths.into_iter(), "bridge"), vec![2, 1, 0]);
 
     let trigger_skill = input_trigger("请运行 /rust", "请运行 /rust".len()).unwrap();
     assert_eq!(trigger_skill.kind, InputTriggerKind::Skill);
@@ -511,7 +495,18 @@ fn skill_and_file_input_candidate_filtering_and_tokenizer() {
         name: "wf-qa".into(),
         path: ".agents/skills/wf-qa/SKILL.md".into(),
     }];
-    let segs = tokenize_skill_message("运行 /wf-qa 和 `/wf-qa`", &skills);
+    let text = "运行 /wf-qa 和 `/wf-qa`\r\n~~~\n/wf-qa\n~~~\n`x`/wf-qa\u{3000}/wf-qa";
+    let segs = tokenize_skill_message(text, &skills);
+    let highlighted: Vec<_> = segs
+        .iter()
+        .filter_map(|segment| match segment {
+            SkillTextSegment::Skill { start, end, .. } => Some(*start..*end),
+            SkillTextSegment::Text { .. } => None,
+        })
+        .collect();
+    let first = "运行 ".len();
+    let len = "/wf-qa".len();
+    assert_eq!(highlighted, [first..first + len, text.len() - len..text.len()]);
     assert!(segs.iter().any(|s| matches!(s, SkillTextSegment::Skill { text, .. } if text == "/wf-qa")));
     assert!(
         segs.iter()
@@ -531,8 +526,8 @@ fn mcp_context_preview_keeps_zero_tokens_and_session_settled_fails_running_turn(
         .sum();
     assert_eq!(mcp_tokens, 0);
 
-    let first = store.begin_context_preview(TEST_WORKSPACE_ROOT);
-    let latest = store.begin_context_preview(TEST_WORKSPACE_ROOT);
+    let first = store.request_context_preview(TEST_WORKSPACE_ROOT, None);
+    let latest = store.request_context_preview(TEST_WORKSPACE_ROOT, None);
     let loaded = |seq| BridgeEvent::ContextPreviewLoaded {
         workspace_root: TEST_WORKSPACE_ROOT.into(),
         seq,
@@ -541,6 +536,19 @@ fn mcp_context_preview_keeps_zero_tokens_and_session_settled_fails_running_turn(
     assert!(!store.apply_bridge_event(loaded(first), None, Instant::now()));
     assert!(store.apply_bridge_event(loaded(latest), None, Instant::now()));
     assert!(!store.apply_bridge_event(loaded(first), None, Instant::now()));
+
+    let seq = store.request_context_preview(TEST_WORKSPACE_ROOT, None);
+    let failure = BridgeEvent::ContextPreviewLoaded {
+        workspace_root: TEST_WORKSPACE_ROOT.into(),
+        seq,
+        result: Err(RpcError::new("unavailable")),
+    };
+    assert!(store.apply_bridge_event(failure, None, Instant::now()));
+    assert_eq!(store.context_preview_error(), Some("unavailable"));
+    assert!(!store.apply_bridge_event(loaded(seq), None, Instant::now()));
+    let retry = store.request_context_preview(TEST_WORKSPACE_ROOT, None);
+    assert_eq!(store.context_preview_error(), None);
+    assert!(store.apply_bridge_event(loaded(retry), None, Instant::now()));
 
     let rev = store.backend.sync.revision;
     store.apply_stream_frame(StreamEnvelope {
@@ -602,11 +610,8 @@ fn failed_submit_restores_only_the_originating_draft() {
 
     let draft_a = Draft { text: "msg A".into(), ..Draft::default() };
     let draft_b = Draft { text: "msg B".into(), ..Draft::default() };
-    let origin_a = origin_session(Some("s-a"));
-    let origin_b = origin_session(Some("s-b"));
-
-    store.pending.in_flight_submits.insert(origin_a, ("s-a".into(), draft_a));
-    store.pending.in_flight_submits.insert(origin_b.clone(), ("s-b".into(), draft_b));
+    store.pending.in_flight_submits.insert("s-a".into(), draft_a);
+    store.pending.in_flight_submits.insert("s-b".into(), draft_b);
 
     store.apply_bridge_event(
         BridgeEvent::SessionSubmitted {
@@ -616,7 +621,7 @@ fn failed_submit_restores_only_the_originating_draft() {
         None,
         now,
     );
-    assert!(store.pending.in_flight_submits.contains_key(&origin_b));
+    assert!(store.pending.in_flight_submits.contains_key("s-b"));
 
     store.apply_bridge_event(
         BridgeEvent::SessionSubmitted {
@@ -636,18 +641,15 @@ fn failed_submit_restores_only_the_originating_draft() {
     seed_test_store(&mut app.store);
     app.last_draft_key = app.store.draft_key().map(str::to_owned);
     app.composer.input = rune::TextEdit::new("");
-    let origin_cur = origin_session(app.store.active_session_id());
     let key_cur = app.store.draft_key().unwrap().to_owned();
     app.store.pending.in_flight_submits.insert(
-        origin_cur,
-        (
-            key_cur,
-            Draft {
-                text: "restored prompt".into(),
-                ..Draft::default()
-            },
-        ),
+        key_cur.clone(),
+        Draft {
+            text: "restored prompt".into(),
+            ..Draft::default()
+        },
     );
+    assert_eq!(app.store.submission_state().blocked_reason, Some(super::copy::SUBMITTING_LABEL));
     app.store.apply_bridge_event(
         BridgeEvent::SessionSubmitted {
             session_id: app.store.active_session_id().map(str::to_owned),
@@ -658,6 +660,25 @@ fn failed_submit_restores_only_the_originating_draft() {
     );
     crate::ui::dispatch::sync_after_state_change(&mut app);
     assert_eq!(app.composer.input.text, "restored prompt");
+
+    app.store.pending.in_flight_submits.insert(
+        key_cur.clone(),
+        Draft {
+            text: "older prompt".into(),
+            ..Draft::default()
+        },
+    );
+    app.store.set_draft_text("newer prompt".into());
+    app.store.apply_bridge_event(
+        BridgeEvent::SessionSubmitted {
+            session_id: Some(key_cur),
+            result: Err(RpcError::new("late error")),
+        },
+        None,
+        now,
+    );
+    assert_eq!(app.store.input_draft().text, "newer prompt");
+    assert!(app.store.pending.in_flight_submits.is_empty());
 }
 
 #[test]
@@ -723,6 +744,19 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
     seed_test_store(&mut store);
     let ws_key = workspace_key(TEST_WORKSPACE_ROOT);
     store.backend.prefs.sidebar_view.collapsed.push(ws_key.clone());
+    store
+        .pending
+        .file_reads
+        .insert((ws_key.clone(), "src/main.rs".into()), ReadStatus::Loading(2));
+    let failure = |seq| BridgeEvent::TextFileRead {
+        cwd: TEST_WORKSPACE_ROOT.into(),
+        path: "src\\main.rs".into(),
+        seq,
+        result: Err(RpcError::new("unavailable")),
+    };
+    assert!(!store.apply_bridge_event(failure(1), None, now));
+    assert!(store.apply_bridge_event(failure(2), None, now));
+    assert_eq!(store.document_and_error(TEST_WORKSPACE_ROOT, "src/main.rs").1, Some("unavailable"));
     store.set_draft_text("wip".into());
     let draft_key = store.ui.drafts.attachment_target(TEST_SESSION_ID);
     store.backend.prefs.viewport_anchors.insert(
@@ -760,6 +794,8 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
         now,
     );
     assert!(!store.backend.prefs.sidebar_view.collapsed.contains(&ws_key));
+    assert!(!store.apply_bridge_event(failure(2), None, now));
+    assert!(store.document_and_error(TEST_WORKSPACE_ROOT, "src/main.rs").1.is_none());
     assert!(!store.ui.drafts.get(TEST_SESSION_ID).has_content());
     assert!(!store.backend.prefs.viewport_anchors.contains_key(TEST_SESSION_ID));
 }
@@ -903,11 +939,9 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
     update_children(&mut store, TEST_SESSION_ID, protocol::SubagentState::Running);
     let session = store.backend.sync.session.as_mut().unwrap();
     assert_eq!(session.subagents.len(), 1);
-    session.subagent_detail = Some(super::execution::SubagentDetail {
-        agent_id: "child".into(),
-        seq: Some(7),
-        ..Default::default()
-    });
+    let mut detail = super::execution::SubagentDetail::new("child".into());
+    detail.seq = Some(7);
+    session.subagent_detail = Some(detail);
     update_children(&mut store, TEST_SESSION_ID, protocol::SubagentState::Completed);
     assert!(!store.apply_bridge_event(
         BridgeEvent::SubagentRead {
@@ -917,8 +951,25 @@ fn active_timeline_matches_build_timeline_and_updates_revision() {
         None,
         Instant::now(),
     ));
-    let detail = store.backend.sync.session.as_ref().unwrap().subagent_detail.as_ref().unwrap();
-    assert!(detail.seq.is_none() && detail.history.is_none());
+    let session = store.backend.sync.session.as_mut().unwrap();
+    let detail = session.subagent_detail.as_mut().unwrap();
+    assert!(detail.seq.is_none() && detail.history().is_none());
+
+    let mut history = test_session_read().history;
+    history.turns.clone_from(&session.facts);
+    detail.replace_history(Ok(history));
+    assert!(!detail.timeline().is_empty());
+    detail.update(Some(TurnEvent::TextDelta {
+        item_id: "child-delta".into(),
+        thinking: false,
+        delta: "新进度".into(),
+    }));
+    assert!(
+        detail
+            .timeline()
+            .iter()
+            .any(|r| matches!(&r.item, TimelineItem::History(item) if item.id() == "child-delta"))
+    );
     assert_eq!(store.timeline_revision(), revision);
 
     let update = |store: &mut AppStore, id: &str, phase, state| {
@@ -1006,7 +1057,7 @@ fn model_selection_prefers_pending_selection_while_running() {
     read.runtime.phase = SessionPhase::Running;
     read.runtime.pending_selection = Some(queued.clone());
     store.apply_session_read_ok(read);
-    assert_eq!(store.model_selection().as_ref(), Some(&queued));
+    assert_eq!(store.model_selection(), Some(&queued));
 }
 
 #[test]
@@ -1017,7 +1068,7 @@ fn drafts_survive_session_switches_and_resync_only_in_the_current_app() {
     store.new_task(None, None);
     assert!(!store.input_draft().has_content());
     store.set_draft_text("new".into());
-    store.trim_cold_caches(None, true);
+    store.trim_cold_caches(true);
     store.apply_bootstrap_result(test_bootstrap());
     assert_eq!(store.input_draft().text, "new");
     store.backend.prefs.selected_session_id = Some(TEST_SESSION_ID.into());

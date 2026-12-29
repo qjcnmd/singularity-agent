@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use agent::agent::{SteeringInboxHandle, UserQuestions};
-use protocol::{ModelSelection, PendingQuestion, SessionPhase, ThreadHistory, TurnEvent, UserQuestionAnswer};
+use agent::agent::{SessionHandles, SteeringInboxHandle, UserQuestions};
+use protocol::{ModelSelection, SessionOperation, SessionPhase, ThreadHistory, TurnEvent};
 use tokio_util::sync::CancellationToken;
 
 use super::activity::Activity;
@@ -15,7 +15,7 @@ pub(super) struct PendingModelSelection {
 pub(super) struct ConversationState {
     pub(super) model: ModelSelection,
     pub(super) pending_model: Option<PendingModelSelection>,
-    pub(super) turn: TurnLifecycle,
+    pub(super) turn: Option<TurnLifecycle>,
     pub(super) last_context_window: Option<u64>,
     pub(super) auto_resume: bool,
     pub(super) inspect_cancel: CancellationToken,
@@ -26,7 +26,7 @@ impl ConversationState {
         Self {
             model,
             pending_model: None,
-            turn: TurnLifecycle::Idle,
+            turn: None,
             last_context_window,
             auto_resume: true,
             inspect_cancel: CancellationToken::new(),
@@ -34,7 +34,12 @@ impl ConversationState {
     }
 
     pub(super) fn phase(&self) -> SessionPhase {
-        self.turn.phase()
+        match &self.turn {
+            None => SessionPhase::Idle,
+            Some(active) if active.operation.token.is_cancelled() => SessionPhase::Stopping,
+            Some(active) if active.compacting => SessionPhase::Compacting,
+            Some(_) => SessionPhase::Running,
+        }
     }
 
     pub(super) fn cancel_inspect(&mut self) {
@@ -42,12 +47,8 @@ impl ConversationState {
         self.inspect_cancel = CancellationToken::new();
     }
 
-    pub(super) fn has_work(
-        &self,
-        bash_tasks: &agent::tools::BashTasks,
-        steering_inbox: &SteeringInboxHandle,
-    ) -> bool {
-        self.turn.is_busy() || bash_tasks.is_busy() || self.has_active_inbox(steering_inbox)
+    pub(super) fn has_work(&self, handles: &SessionHandles) -> bool {
+        self.turn.is_some() || handles.bash_tasks.is_busy() || self.has_active_inbox(&handles.steering_inbox)
     }
 
     pub(super) fn has_active_inbox(&self, steering_inbox: &SteeringInboxHandle) -> bool {
@@ -65,113 +66,97 @@ impl ConversationState {
     pub(super) fn pause_background_resume(&mut self, steering_inbox: &SteeringInboxHandle) {
         self.auto_resume = false;
         steering_inbox.cancel();
-        self.turn.cancel();
-    }
-}
-
-pub(super) enum TurnLifecycle {
-    Idle,
-    Turn {
-        turn_id: String,
-        compacting: bool,
-        token: CancellationToken,
-        user_stopped: Arc<AtomicBool>,
-        questions: Arc<UserQuestions>,
-        activity: Activity,
-    },
-    ManualCompaction {
-        token: CancellationToken,
-        user_stopped: Arc<AtomicBool>,
-        activity: Activity,
-    },
-}
-
-impl TurnLifecycle {
-    pub(super) fn is_busy(&self) -> bool {
-        !matches!(self, Self::Idle)
+        self.cancel_operation();
     }
 
-    pub(super) fn phase(&self) -> SessionPhase {
-        match self {
-            Self::Idle => SessionPhase::Idle,
-            Self::Turn { token, .. } | Self::ManualCompaction { token, .. } if token.is_cancelled() => {
-                SessionPhase::Stopping
-            }
-            Self::Turn { compacting: true, .. } | Self::ManualCompaction { .. } => SessionPhase::Compacting,
-            Self::Turn { compacting: false, .. } => SessionPhase::Running,
+    pub(super) fn cancel_operation(&self) {
+        if let Some(active) = &self.turn {
+            active.operation.token.cancel();
         }
     }
 
-    pub(super) fn turn_id(&self) -> Option<&str> {
-        match self {
-            Self::Turn { turn_id, .. } => Some(turn_id.as_str()),
-            Self::Idle | Self::ManualCompaction { .. } => None,
-        }
+    pub(super) fn abort(&self) -> Option<SessionOperation> {
+        let operation = &self.turn.as_ref()?.operation;
+        // Workers waking on cancellation must already see the user's stop request.
+        operation.user_stopped.store(true, Ordering::Release);
+        operation.token.cancel();
+        Some(operation.source)
+    }
+
+    pub(super) fn questions(&self) -> Option<&UserQuestions> {
+        let operation = &self.turn.as_ref()?.operation;
+        (operation.source == SessionOperation::Turn && !operation.token.is_cancelled())
+            .then_some(&operation.questions)
     }
 
     pub(super) fn set_compacting(&mut self, value: bool) -> bool {
-        match self {
-            Self::Turn { compacting, .. } if *compacting != value => {
-                *compacting = value;
-                true
-            }
-            Self::Idle | Self::Turn { .. } | Self::ManualCompaction { .. } => false,
+        let Some(active) = &mut self.turn else {
+            return false;
+        };
+        if active.operation.source != SessionOperation::Turn || active.compacting == value {
+            return false;
         }
+        active.compacting = value;
+        true
     }
 
-    pub(super) fn pending_question(&self) -> Option<PendingQuestion> {
-        match self {
-            Self::Turn { token, questions, .. } if !token.is_cancelled() => questions.pending(),
-            Self::Idle | Self::Turn { .. } | Self::ManualCompaction { .. } => None,
-        }
-    }
-
-    pub(super) fn answer_question(
-        &self,
-        item_id: &str,
-        answers: Vec<UserQuestionAnswer>,
-    ) -> Result<(), String> {
-        match self {
-            Self::Turn { token, questions, .. } if !token.is_cancelled() => {
-                questions.answer(item_id, answers)
-            }
-            Self::Idle | Self::Turn { .. } | Self::ManualCompaction { .. } => {
-                Err("该任务已停止等待回答。".into())
-            }
-        }
-    }
-
-    pub(super) fn abort(&self) -> bool {
-        match self {
-            Self::Turn { token, user_stopped, .. } | Self::ManualCompaction { token, user_stopped, .. } => {
-                // Publish user_stopped before cancelling so workers waking on token observe it.
-                user_stopped.store(true, Ordering::Release);
-                token.cancel();
-                true
-            }
-            Self::Idle => false,
-        }
-    }
-
-    pub(super) fn cancel(&self) {
-        match self {
-            Self::Turn { token, .. } | Self::ManualCompaction { token, .. } => token.cancel(),
-            Self::Idle => {}
-        }
-    }
-
-    pub(super) fn apply_event(&mut self, event: &TurnEvent) {
-        match self {
-            Self::Idle => {}
-            Self::Turn { activity, .. } | Self::ManualCompaction { activity, .. } => activity.apply(event),
-        }
+    pub(super) fn apply_event(&mut self, event: &TurnEvent) -> Option<&str> {
+        let active = self.turn.as_mut()?;
+        active.activity.apply(event);
+        let operation = &active.operation;
+        (operation.source == SessionOperation::Turn).then_some(operation.turn_id.as_str())
     }
 
     pub(super) fn merge_activity(&self, page: &mut ThreadHistory) {
-        match self {
-            Self::Idle => {}
-            Self::Turn { turn_id, activity, .. } => activity.merge_turn(page, turn_id),
-            Self::ManualCompaction { activity, .. } => activity.merge_manual_compaction(page),
+        if let Some(active) = &self.turn {
+            match active.operation.source {
+                SessionOperation::Turn => active.activity.merge_turn(page, &active.operation.turn_id),
+                SessionOperation::Compaction => active.activity.merge_manual_compaction(page),
+            }
+        }
+    }
+}
+
+pub(super) struct Operation {
+    pub(super) source: SessionOperation,
+    pub(super) turn_id: String,
+    pub(super) started_at: Option<String>,
+    pub(super) token: CancellationToken,
+    pub(super) questions: Arc<UserQuestions>,
+    pub(super) selection: ModelSelection,
+    user_stopped: AtomicBool,
+}
+
+impl Operation {
+    pub(super) fn new(source: SessionOperation, selection: ModelSelection) -> Self {
+        Self {
+            source,
+            turn_id: uuid::Uuid::new_v4().to_string(),
+            started_at: None,
+            token: CancellationToken::new(),
+            questions: Arc::default(),
+            selection,
+            user_stopped: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn user_stopped(&self) -> bool {
+        self.user_stopped.load(Ordering::Acquire)
+    }
+}
+
+pub(super) struct TurnLifecycle {
+    operation: Arc<Operation>,
+    compacting: bool,
+    activity: Activity,
+}
+
+impl TurnLifecycle {
+    pub(super) fn new(operation: Arc<Operation>) -> Self {
+        Self {
+            compacting: operation.source == SessionOperation::Compaction,
+            operation,
+            activity: Activity::default(),
         }
     }
 }

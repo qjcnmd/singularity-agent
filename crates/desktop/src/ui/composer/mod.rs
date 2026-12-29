@@ -4,7 +4,7 @@ mod popups;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use protocol::{ContextGroup, SessionPhase, SkillMetadata};
+use protocol::{ContextGroup, SessionPhase};
 use rune::{
     ClipboardContent, Color, El, EnterKeyHint, Key, Pixels, TextEdit, TextStyle, auto_grow, col, el, row,
     text_input,
@@ -13,7 +13,6 @@ use rune::{
 use crate::state::AppStore;
 use crate::state::drafts::{InputTrigger, input_trigger};
 use crate::state::sync::selected_session_phase;
-use crate::state::workspace::workspace_key;
 use crate::theme::{CONVERSATION_MAX_WIDTH, FONT_SIZE_MESSAGE, RADIUS_COMPOSER, ThemeTokens, shadow};
 
 use super::motion::{PopoverAnim, PopoverSpec, clamp_dt};
@@ -23,9 +22,10 @@ use capsules::context_capsules_bar;
 
 pub(crate) use capsules::module_switch;
 pub use capsules::{capsule_popover_view, capsule_visible};
+pub(crate) use popups::active_candidate;
 use popups::{
-    SendMode, build_candidate_popup, clamp_char_boundary, composer_toolbar, draft_annotations_tray,
-    draft_images_row, file_chips_row, resolve_skill_fallback,
+    SendMode, build_candidate_popup, composer_toolbar, draft_annotations_tray, draft_images_row,
+    file_chips_row,
 };
 
 pub(super) const CANDIDATE_ROW_HEIGHT: f32 = 33.0;
@@ -70,8 +70,6 @@ pub struct ComposerUi {
     pub capsule_rects: Vec<(CapsulePopover, [f32; 4])>,
     pub model_trigger_rect: Option<[f32; 4]>,
     pub model_trigger_hovered: bool,
-    pub skill_candidates: Vec<SkillMetadata>,
-    pub file_candidates: Vec<String>,
     pub decoded_images: BTreeMap<u64, Pixels>,
     pub busy_spin_sec: f32,
     pub drop_hovered: bool,
@@ -94,8 +92,6 @@ impl Default for ComposerUi {
             capsule_rects: Vec::new(),
             model_trigger_rect: None,
             model_trigger_hovered: false,
-            skill_candidates: Vec::new(),
-            file_candidates: Vec::new(),
             decoded_images: BTreeMap::new(),
             busy_spin_sec: 0.0,
             drop_hovered: false,
@@ -106,6 +102,10 @@ impl Default for ComposerUi {
 }
 
 impl ComposerUi {
+    pub(crate) fn highlighted_suggestion(&self, count: usize) -> usize {
+        self.suggestion_index.min(count.saturating_sub(1))
+    }
+
     pub fn is_capsule_visible(&self) -> bool {
         self.capsule_visible_kind.is_some() && self.capsule_anim.is_visible()
     }
@@ -197,9 +197,8 @@ pub enum ComposerAction {
     ClearAnnotations,
     JumpToAnnotation(String),
     RemoveAnnotation(String),
-    SelectSkillCandidate { name: String, start: usize, end: usize },
-    SelectFileCandidate { path: String, start: usize, end: usize },
-    MoveSuggestion(isize),
+    SelectCandidate { text: String, start: usize, end: usize },
+    MoveSuggestion { delta: isize, count: usize },
     AcceptActiveSuggestion,
     DismissSuggestions,
     ToggleModelPicker,
@@ -232,20 +231,16 @@ pub(super) fn circle_x<S: 'static>(
     icon_button(size, size * 0.5, label, hover, icon_el, on_press).key(key).fill(bg)
 }
 
-pub fn insert_trigger_candidate(edit: &mut TextEdit, start: usize, end: usize, replacement: &str) {
-    let s = clamp_char_boundary(&edit.text, start);
-    let e = clamp_char_boundary(&edit.text, end.max(s));
-    let mut next = String::with_capacity(edit.text.len() + replacement.len());
-    next.push_str(&edit.text[..s]);
-    next.push_str(replacement);
-    next.push_str(&edit.text[e..]);
+pub(crate) fn replace_input_range(edit: &mut TextEdit, start: usize, end: usize, replacement: &str) {
+    let s = edit.text.floor_char_boundary(start);
+    let e = edit.text.floor_char_boundary(end.max(s));
+    edit.text.replace_range(s..e, replacement);
     edit.anchor = s + replacement.len();
     edit.focus = edit.anchor;
-    edit.text = next;
 }
 
 pub fn active_composer_trigger(ui: &ComposerUi) -> Option<InputTrigger> {
-    input_trigger(&ui.input.text, clamp_char_boundary(&ui.input.text, ui.input.focus))
+    input_trigger(&ui.input.text, ui.input.text.floor_char_boundary(ui.input.focus))
 }
 
 pub fn composer_view<S: 'static>(
@@ -269,43 +264,21 @@ pub fn composer_view<S: 'static>(
     let can_send = !shows_stop
         && (submission.can_submit || (submission.blocked_reason.is_none() && has_content && !input_disabled));
 
-    let trig = (!pending_q).then(|| active_composer_trigger(ui)).flatten();
     let approx_anchor_top = if session_id.is_none() {
         win_size.1 * 0.44
     } else {
         win_size.1 - 150.0
     };
     let cand_max_h = (approx_anchor_top - 52.0).clamp(60.0, CANDIDATE_MAX_HEIGHT);
-    let popup = ui
-        .suggestions_open
-        .then(|| {
-            trig.and_then(|t| {
-                let skill_fb = resolve_skill_fallback(store, ui);
-                let ws_skills_error = store
-                    .active_workspace()
-                    .and_then(|ws| store.pending.skills_errors.get(&workspace_key(ws)))
-                    .map(String::as_str);
-                let skills_loading = store.active_workspace().is_some()
-                    && skill_fb.is_none()
-                    && ui.skill_candidates.is_empty()
-                    && ws_skills_error.is_none();
-                build_candidate_popup(
-                    &t,
-                    &ui.skill_candidates,
-                    skill_fb,
-                    skills_loading,
-                    ws_skills_error,
-                    &ui.file_candidates,
-                    ui.suggestion_index,
-                    cand_max_h,
-                    tokens,
-                    on_action.clone(),
-                )
-            })
+    let popup = if ui.suggestions_open && !pending_q {
+        active_composer_trigger(ui).and_then(|trigger| {
+            build_candidate_popup(store, &trigger, ui, cand_max_h, tokens, on_action.clone())
         })
-        .flatten();
+    } else {
+        None
+    };
     let has_popup = popup.is_some();
-    let has_cands = popup.as_ref().is_some_and(|(_, _, count)| *count > 0);
+    let count = popup.as_ref().map_or(0, |(_, _, count)| *count);
 
     let (on_chg, on_key, on_sub, on_paste, edit_for_key, edit_for_paste) = (
         on_action.clone(),
@@ -342,12 +315,7 @@ pub fn composer_view<S: 'static>(
             } else if !content.text().is_empty() {
                 let ed = edit_for_paste(s);
                 let (a, b) = (ed.anchor.min(ed.focus), ed.anchor.max(ed.focus));
-                let sa = clamp_char_boundary(&ed.text, a);
-                let sb = clamp_char_boundary(&ed.text, b);
-                ed.text.replace_range(sa..sb, content.text());
-                let next = sa + content.text().len();
-                ed.anchor = next;
-                ed.focus = next;
+                replace_input_range(ed, a, b, content.text());
                 on_paste(s, ComposerAction::DraftChanged);
             }
         })
@@ -359,16 +327,16 @@ pub fn composer_view<S: 'static>(
                 on_key(s, ComposerAction::DismissSuggestions);
                 return true;
             }
-            if !has_cands {
+            if count == 0 {
                 return false;
             }
             match ev.key {
                 Key::Down => {
-                    on_key(s, ComposerAction::MoveSuggestion(1));
+                    on_key(s, ComposerAction::MoveSuggestion { delta: 1, count });
                     true
                 }
                 Key::Up => {
-                    on_key(s, ComposerAction::MoveSuggestion(-1));
+                    on_key(s, ComposerAction::MoveSuggestion { delta: -1, count });
                     true
                 }
                 Key::Tab => {

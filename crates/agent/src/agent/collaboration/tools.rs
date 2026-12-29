@@ -173,35 +173,23 @@ impl Agent {
 
             let inbox = SteeringInboxHandle::default();
             inbox.delegate(prompt);
-            let cancel = CancellationToken::new();
+            let active = Active::new(inbox);
             let child = ChildRun {
                 dir: dir.clone(),
-                resume,
                 parent,
                 config,
                 selection: record.visible.selection.clone(),
-                inbox: inbox.clone(),
-                cancel: cancel.clone(),
+                inbox: active.inbox.clone(),
+                cancel: active.cancel.clone(),
                 collaboration: Collaboration {
                     group: Some(Arc::clone(&group)),
                     child: Some(id.clone()),
                     allowed_mcp: record.allowed_mcp.clone(),
                 },
             };
-            let slot = Slot {
-                dir,
-                record,
-                active: Some(Active {
-                    live: Default::default(),
-                    turn_id: new_entry_id(),
-                    inbox,
-                    cancel,
-                    stop_source: None,
-                    last_message: None,
-                }),
-            };
+            let slot = Slot { dir, record, active: Some(active) };
             group.register(slot, &signal)?;
-            group.launch(id.clone(), child);
+            group.launch(id.clone(), child, resume);
             Ok(format!("agent_id={id}"))
         });
         start.await.map_err(|e| e.to_string())?
@@ -240,7 +228,7 @@ impl Agent {
                         });
                         if current.state == State::Waiting
                             && let Some(message) =
-                                slot.active.as_ref().and_then(|active| active.last_message.as_ref())
+                                slot.active.as_ref().and_then(|active| active.live.last_message.as_ref())
                         {
                             row["message"] = json!(message);
                         }
@@ -254,10 +242,10 @@ impl Agent {
                     {
                         let mut slots = g.lock();
                         let slot = slots.get_mut(id).ok_or("Unknown sender")?;
-                        if self.inbox.has_user_input() {
+                        if self.inbox().has_user_input() {
                             return Ok("Input available".into());
                         }
-                        if slot.active.as_ref().is_none_or(|active| active.last_message.is_none()) {
+                        if slot.active.as_ref().is_none_or(|active| active.live.last_message.is_none()) {
                             return Err("Send the parent a message before waiting for a reply.".into());
                         }
                         slot.record.visible.state = State::Waiting;
@@ -267,14 +255,14 @@ impl Agent {
                     (g.changed)();
                     tokio::select! {
                         () = cancel.cancelled() => Err("Cancelled".into()),
-                        () = self.inbox.wait(true) => Ok("Input available".into()),
+                        () = self.inbox().wait(true) => Ok("Input available".into()),
                     }
                 } else {
                     loop {
                         // A child can start waiting after the parent consumed its question.
                         let changed = g.settled.notified();
                         if !g.lock().values().any(|s| s.record.visible.state == State::Running)
-                            && self.inbox.is_empty()
+                            && self.inbox().is_empty()
                         {
                             return Err(
                                 "No subagent can proceed. Check list_agents for pending questions.".into()
@@ -282,7 +270,7 @@ impl Agent {
                         }
                         tokio::select! {
                             () = cancel.cancelled() => return Err("Cancelled".into()),
-                            () = self.inbox.wait(false) => return Ok("Input available".into()),
+                            () = self.inbox().wait(false) => return Ok("Input available".into()),
                             () = changed => {}
                         }
                     }
@@ -301,7 +289,7 @@ impl Agent {
                     if cancel.is_cancelled() || active.cancel.is_cancelled() {
                         return Err("Stopped".into());
                     }
-                    active.last_message = Some(message.to_owned());
+                    active.live.last_message = Some(message.to_owned());
                     g.parent.agent_message(id, new_entry_id(), format!("[{id}] Message: {message}"), false);
                 } else {
                     return self

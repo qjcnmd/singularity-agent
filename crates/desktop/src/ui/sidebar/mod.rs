@@ -2,7 +2,7 @@ mod rows;
 
 use std::collections::BTreeSet;
 
-use protocol::Workspace;
+use protocol::ThreadSummary;
 use rune::{
     Color, Cursor, El, InputMode, Key, ScrollSpec, TextEdit, TextStyle, col, el, row, text, text_input,
 };
@@ -13,15 +13,17 @@ use super::motion::{DUR_SMOOTH, DrawerTween, EnterAnim, SlidingPill, clamp_dt, s
 use super::primitives::{ResizeHandleSpec, dispatch_resize_drag, icon_button, lbl, menu_item, resize_handle};
 use crate::icons;
 use crate::state::AppStore;
-use crate::state::copy::{NEW_TASK_TITLE, workspace_name};
+use crate::state::copy::NEW_TASK_TITLE;
 use crate::state::prefs::{SIDEBAR_WIDTH_MIN, clamp_sidebar_width};
-use crate::state::workspace::{resolve_session_title, workspace_key};
+use crate::state::workspace::{path_base_name, resolve_session_title, workspace_key};
 use crate::theme::{HEADER_HEIGHT, RADIUS_MD, RADIUS_SM, ThemeTokens, color_mix_srgb, shadow};
 
 pub(super) use rows::current_epoch_secs;
 use rows::{sidebar_footer, workspace_section};
 
-pub(super) const VISIBLE_SESSION_LIMIT: usize = 5;
+const VISIBLE_SESSION_LIMIT: usize = 5;
+const SESSION_ROW_HEIGHT: f32 = 32.0;
+const SESSION_ROW_GAP: f32 = 2.0;
 pub(super) const RESIZE_HANDLE_HIT_WIDTH: f32 = 8.0;
 pub(super) const SIDEBAR_WORDMARK: &str = app_core::identity::APP_NAME;
 pub(super) const DUR_SIDEBAR_COLLAPSE: f64 = 0.24;
@@ -87,34 +89,32 @@ impl Default for SidebarUi {
 }
 
 impl SidebarUi {
+    fn visible_sessions<'s>(&self, root: &str, sessions: &'s [ThreadSummary]) -> &'s [ThreadSummary] {
+        if self.expanded_workspaces.contains(root) {
+            sessions
+        } else {
+            &sessions[..sessions.len().min(VISIBLE_SESSION_LIMIT)]
+        }
+    }
+
     pub fn sync_session_slider_from_store(&mut self, store: &AppStore) {
-        let mut found: Option<(String, usize)> = None;
         if let Some(sid) = store.active_session_id() {
             for ws in store.workspaces() {
                 let root = workspace_key(&ws.root);
-                let sessions = store.sessions_for_workspace(&root);
-                let show_all = self.expanded_workspaces.contains(&root);
-                let visible = if show_all {
-                    sessions
-                } else {
-                    &sessions[..sessions.len().min(VISIBLE_SESSION_LIMIT)]
-                };
+                let visible = self.visible_sessions(&root, store.sessions_for_workspace(&root));
                 if let Some(idx) = visible.iter().position(|s| s.thread_id == sid) {
-                    found = Some((root, idx));
-                    break;
+                    self.sync_session_slider(Some(&root), Some(idx));
+                    return;
                 }
             }
         }
-        match found {
-            Some((ws, idx)) => self.sync_session_slider(Some(&ws), Some(idx)),
-            None => self.sync_session_slider(None, None),
-        }
+        self.sync_session_slider(None, None);
     }
 
     pub fn sync_session_slider(&mut self, active_ws: Option<&str>, active_idx: Option<usize>) {
         match (active_ws, active_idx) {
             (Some(ws), Some(idx)) => {
-                let y = 2.0 + idx as f32 * 34.0;
+                let y = SESSION_ROW_GAP + idx as f32 * (SESSION_ROW_HEIGHT + SESSION_ROW_GAP);
                 if self.session_slider_ws.as_deref() == Some(ws) && self.session_slider.is_initialized() {
                     self.session_slider.move_to(y);
                 } else {
@@ -540,7 +540,7 @@ pub(super) fn search_results_section<S: 'static>(
             continue;
         };
         let title = resolve_session_title(sessions, summary);
-        let ws_label = workspace_name(&Workspace { root: hit.workspace_root.clone() });
+        let ws_label = path_base_name(&hit.workspace_root);
         let (sid, eid, pick) = (hit.session_id.clone(), hit.entry_id.clone(), on_action.clone());
         let head = row()
             .w_full()

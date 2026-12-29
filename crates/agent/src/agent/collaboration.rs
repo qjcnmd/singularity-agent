@@ -49,19 +49,40 @@ enum StopSource {
     Shutdown,
 }
 
-#[derive(Default)]
 struct LiveTurn {
+    id: String,
+    last_message: Option<String>,
     activity: super::activity::Activity,
     updates: Option<tokio::sync::broadcast::Sender<TurnEvent>>,
 }
 
 struct Active {
     live: LiveTurn,
-    turn_id: String,
     inbox: SteeringInboxHandle,
     cancel: CancellationToken,
     stop_source: Option<StopSource>,
-    last_message: Option<String>,
+}
+
+impl LiveTurn {
+    fn new() -> Self {
+        Self {
+            id: new_entry_id(),
+            last_message: None,
+            activity: Default::default(),
+            updates: None,
+        }
+    }
+}
+
+impl Active {
+    fn new(inbox: SteeringInboxHandle) -> Self {
+        Self {
+            live: LiveTurn::new(),
+            inbox,
+            cancel: CancellationToken::new(),
+            stop_source: None,
+        }
+    }
 }
 
 fn subagent_dir(session: &SessionManager, agent_id: &str) -> PathBuf {
@@ -76,7 +97,7 @@ impl Slot {
             .filter(|active| !active.cancel.is_cancelled())
             .ok_or("Subagent is stopping.")?;
         active.inbox.delegate(text);
-        active.last_message = None;
+        active.live.last_message = None;
         self.record.visible.state = State::Running;
         self.record.visible.error = None;
         Ok(())
@@ -181,7 +202,7 @@ impl Collaboration {
         let live = slot.active.as_mut().map(|active| {
             let updates = active.live.updates.get_or_insert_with(|| tokio::sync::broadcast::channel(256).0);
             super::child_session::LiveHistory {
-                turn_id: active.turn_id.clone(),
+                turn_id: active.live.id.clone(),
                 activity: active.live.activity.clone(),
                 events: updates.subscribe(),
             }
@@ -274,22 +295,21 @@ impl Collaboration {
     }
 }
 
-fn tool_activity(name: String, args: &serde_json::Value) -> SubagentActivity {
+fn tool_activity(name: &str, path: Option<&str>, description: Option<&str>) -> SubagentActivity {
     use BuiltinToolName::{Bash, Edit, Glob, Grep, Read, Write};
-    let field = match BuiltinToolName::from_name(&name) {
-        Some(Read | Edit | Write | Grep | Glob) => Some("path"),
-        Some(Bash) => Some("description"),
+    let field = match BuiltinToolName::from_name(name) {
+        Some(Read | Edit | Write | Grep | Glob) => path.map(|value| ("path", value)),
+        Some(Bash) => description.map(|value| ("description", value)),
         _ => None,
     };
     let mut preview = serde_json::json!({});
-    if let Some(key) = field
-        && let Some(text) = args[key].as_str()
+    if let Some((key, text)) = field
         && text.len() <= 256
         && !text.contains(['\r', '\n'])
     {
         preview[key] = text.into();
     }
-    SubagentActivity::Tool { name, args: preview }
+    SubagentActivity::Tool { name: name.to_owned(), args: preview }
 }
 
 impl Group {
@@ -297,9 +317,12 @@ impl Group {
         self.slots.lock().expect("subagent state poisoned")
     }
 
-    fn observe(&self, id: &str, event: AgentEvent, tools: &mut Vec<(String, SubagentActivity)>) {
+    fn observe(&self, id: &str, event: AgentEvent) {
+        let mut slots = self.lock();
+        let Some(slot) = slots.get_mut(id) else { return };
+        let visible = &mut slot.record.visible;
         if let AgentEvent::Turn(event) | AgentEvent::TurnCommitted { event, .. } = &event
-            && let Some(active) = self.lock().get_mut(id).and_then(|slot| slot.active.as_mut())
+            && let Some(active) = &mut slot.active
         {
             active.live.activity.apply(event);
             if let Some(tx) = &active.live.updates
@@ -310,30 +333,22 @@ impl Group {
         }
         let activity = match event {
             AgentEvent::ProviderAttempt { observation, .. } => {
-                if let Some(slot) = self.lock().get_mut(id) {
-                    observation.accumulate_into(slot.record.visible.usage.get_or_insert_default());
-                }
+                observation.accumulate_into(visible.usage.get_or_insert_default());
                 return;
             }
             AgentEvent::CompactionStateChanged(active) => active.then_some(SubagentActivity::Compacting),
             AgentEvent::Turn(TurnEvent::TextDelta { thinking: true, .. }) => Some(SubagentActivity::Thinking),
             AgentEvent::Turn(TurnEvent::TextDelta { .. }) => Some(SubagentActivity::Responding),
             AgentEvent::Turn(TurnEvent::ToolPreparing(progress)) => {
-                Some(tool_activity(progress.name, &serde_json::json!({"path": progress.path})))
+                Some(tool_activity(&progress.name, progress.path.as_deref(), None))
             }
-            AgentEvent::Turn(TurnEvent::ItemUpdated {
-                item: HistoryItem::Tool { id, name, args, .. },
-            }) => {
-                let activity = tool_activity(name, &args);
-                tools.push((id, activity.clone()));
-                Some(activity)
-            }
-            AgentEvent::TurnCommitted {
-                event: TurnEvent::ToolFinished { item_id, .. },
-                ..
+            AgentEvent::Turn(TurnEvent::ItemUpdated { item: HistoryItem::Tool { .. } })
+            | AgentEvent::TurnCommitted {
+                event: TurnEvent::ToolFinished { .. }, ..
             } => {
-                tools.retain(|(key, _)| key != &item_id);
-                tools.last().map(|(_, activity)| activity.clone())
+                slot.active.as_ref().and_then(|active| active.live.activity.last_tool()).map(
+                    |(name, args)| tool_activity(name, args["path"].as_str(), args["description"].as_str()),
+                )
             }
             AgentEvent::TurnCommitted {
                 event: TurnEvent::ItemUpdated { item: HistoryItem::Message { .. } },
@@ -342,9 +357,6 @@ impl Group {
             | AgentEvent::Turn(TurnEvent::MessageDiscarded { .. }) => None,
             _ => return,
         };
-        let mut slots = self.lock();
-        let Some(slot) = slots.get_mut(id) else { return };
-        let visible = &mut slot.record.visible;
         if visible.state == State::Running && visible.activity != activity {
             visible.activity = activity;
             drop(slots);
@@ -352,11 +364,12 @@ impl Group {
         }
     }
 
-    fn launch(self: Arc<Self>, id: String, input: ChildRun) {
-        tokio::spawn(self.supervise(id, input));
+    // A synchronous launch boundary breaks the Send dependency from Agent::run back to delegate.
+    fn launch(self: Arc<Self>, id: String, input: ChildRun, resume: bool) {
+        tokio::spawn(self.supervise(id, Arc::new(input), resume));
     }
 
-    async fn supervise(self: Arc<Self>, id: String, mut input: ChildRun) {
+    async fn supervise(self: Arc<Self>, id: String, input: Arc<ChildRun>, mut resume: bool) {
         let mut resident = None;
         loop {
             let turn_id = {
@@ -364,27 +377,25 @@ impl Group {
                 let Some(active) = slots.get(&id).and_then(|slot| slot.active.as_ref()) else {
                     return;
                 };
-                active.turn_id.clone()
+                active.live.id.clone()
             };
             let initial_input = input.inbox.first_user_id();
-            let again = input.clone();
             let group = Arc::clone(&self);
             let key = id.clone();
-            let previous = resident.take();
-            let outcome = tokio::spawn(async move {
-                let mut tools = Vec::new();
-                child_session::run(input, turn_id, previous, move |event| {
-                    group.observe(&key, event, &mut tools);
-                })
-                .await
-            })
+            let outcome = tokio::spawn(child_session::run(
+                Arc::clone(&input),
+                resume,
+                turn_id,
+                resident.take(),
+                move |event| group.observe(&key, event),
+            ))
             .await;
             let run = match outcome {
                 Ok(Ok((result, session))) => {
                     resident = session;
                     result
                 }
-                Ok(Err(_)) if again.cancel.is_cancelled() => RunResult::Stopped,
+                Ok(Err(_)) if input.cancel.is_cancelled() => RunResult::Stopped,
                 Ok(Err(error)) => RunResult::Failed(error),
                 Err(error) => {
                     tracing::error!(%id, %error, "child execution interrupted");
@@ -393,15 +404,13 @@ impl Group {
             };
             let group = Arc::clone(&self);
             let key = id.clone();
-            let resume =
+            resume =
                 tokio::task::spawn_blocking(move || group.finish_run(&key, run, initial_input.as_deref()))
                     .await
                     .expect("child finalization completes while the runtime is running");
             if !resume {
                 return;
             }
-            input = again;
-            input.resume = true;
         }
     }
 
@@ -458,9 +467,7 @@ impl Group {
             // A resident child still owns its processes, even if a stop raced this write.
             let resume = state == State::Running || followup;
             if resume {
-                active.last_message = None;
-                active.turn_id = new_entry_id();
-                active.live = LiveTurn::default();
+                active.live = LiveTurn::new();
                 meta.visible.state = State::Running;
                 meta.visible.error = None;
             }

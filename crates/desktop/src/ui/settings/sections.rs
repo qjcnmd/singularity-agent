@@ -6,7 +6,7 @@ use crate::icons::{MINUS, PLUS, lucide};
 use crate::state::prefs::{
     AccentId, MESSAGE_FONT_SIZE_MAX, MESSAGE_FONT_SIZE_MIN, ModelPickerStyle, ThemeMode,
 };
-use crate::state::{AppStore, ORIGIN_WEB_SEARCH, PendingAction, origin_remove_provider};
+use crate::state::{AppStore, PendingAction};
 use crate::theme::{
     RADIUS_MD, RADIUS_MODAL, RADIUS_PILL, RADIUS_SM, SETTINGS_MODAL_HEIGHT, SETTINGS_MODAL_WIDTH,
     SETTINGS_SIDEBAR_WIDTH, ThemeTokens, apply_shadows, hex,
@@ -20,8 +20,8 @@ use super::models::{discovered_models_dialog, model_editor_dialog, models_sectio
 use super::skills_instructions::{instructions_section_view, skills_section_view};
 use super::widgets::{model_config_error_alert, page_frame};
 use super::{
-    SettingsAction, SettingsSection, SettingsUi, confirm_dialog_view, fast_anim, field_col,
-    has_pending_model_mutation, lbl, primary_button, settings_card, text_btn,
+    SettingsAction, SettingsSection, SettingsUi, confirm_dialog_view, fast_anim, field_col, lbl,
+    primary_button, settings_card, text_btn,
 };
 
 #[expect(
@@ -39,7 +39,7 @@ pub fn settings_modal_view<S: 'static>(
     let (tokens, kit) = (&theme.tokens, &theme.kit);
     let modal_w = SETTINGS_MODAL_WIDTH.min((viewport_size.0 - 48.0).max(360.0));
     let modal_h = SETTINGS_MODAL_HEIGHT.min((viewport_size.1 - 48.0).max(320.0));
-    let busy = has_pending_model_mutation(store);
+    let busy = store.pending.provider_pending() || store.is_pending(&PendingAction::SaveWebSearch);
     let mut nav = col().w_full();
     for section in SettingsSection::ALL {
         let selected = ui.active_section == section;
@@ -202,11 +202,10 @@ pub fn settings_modal_view<S: 'static>(
             on_ui.clone(),
         ));
     }
-    if let Some(ref candidates) = ui.discovered_models {
+    if let Some(models) = &ui.discovered_models {
         let existing = ui.provider_editor.as_ref().map_or(&[][..], |p| p.models.as_slice());
         overlay = overlay.child(discovered_models_dialog(
-            candidates,
-            &ui.discovered_picked,
+            models,
             existing,
             sub_p,
             viewport_size,
@@ -217,8 +216,7 @@ pub fn settings_modal_view<S: 'static>(
     if let Some(ref mcp_form) = ui.mcp_editor {
         overlay = overlay.child(mcp_editor_dialog(
             mcp_form,
-            ui.mcp_busy,
-            ui.mcp_error.as_deref(),
+            store.pending.mcp_pending(),
             sub_p,
             viewport_size,
             tokens,
@@ -232,14 +230,13 @@ pub fn settings_modal_view<S: 'static>(
         let err = store
             .pending
             .action_errors
-            .get(&origin_remove_provider(&rm.provider_id))
+            .get(&PendingAction::RemoveProvider(rm.provider_id.clone()))
             .map(String::as_str);
         let (c_act, ok_act) = (on_action.clone(), on_action.clone());
         overlay = overlay.child(confirm_dialog_view(
             "删除提供方",
             &format!("删除“{name}”及其模型和 API 密钥？"),
             "删除",
-            true,
             busy,
             err,
             sub_p,
@@ -255,9 +252,8 @@ pub fn settings_modal_view<S: 'static>(
             "删除 MCP",
             &format!("删除“{}”的配置？", rm.server_id),
             "删除",
-            true,
-            ui.mcp_busy,
-            ui.mcp_error.as_deref(),
+            store.pending.mcp_pending(),
+            None,
             sub_p,
             viewport_size,
             tokens,
@@ -400,7 +396,7 @@ fn web_search_section_view<S: 'static>(
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
-    let catalog = store.backend.sync.bootstrap.as_ref().map(|b| &b.model_catalog);
+    let catalog = store.model_catalog();
     let saved = catalog.map(|c| &c.web_search);
     let cred_ok = saved.is_some_and(|w| w.credential_configured);
     let unreadable = catalog.is_some_and(|c| c.error.is_some() && c.providers.is_empty());
@@ -456,7 +452,7 @@ fn web_search_section_view<S: 'static>(
         .child(status_line)
         .child(field_col("API 地址", url_in, tokens))
         .child(field_col("API 密钥", key_row, tokens));
-    if let Some(err) = store.pending.action_errors.get(ORIGIN_WEB_SEARCH) {
+    if let Some(err) = store.pending.action_errors.get(&PendingAction::SaveWebSearch) {
         form = form.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
     let save_act = on_action.clone();

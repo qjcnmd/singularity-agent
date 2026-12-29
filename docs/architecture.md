@@ -16,8 +16,8 @@ Singularity 是本地单用户 AI 编程工作台：原生桌面 GUI（`singular
 
 ## 状态所有权与停机顺序
 
-* **`RegistryActor`**：串行管理会话打开、创建、删除（占位挡新请求 → 排空 → 删存储）与项目移除（确认空闲 → 停会话 → 断目录 MCP）；会话缓存目标容量 16，忙碌会话可临时超限。
-* **`SessionActor`**：串行维护单会话回合（`TurnLifecycle`）、后台任务、内存历史投影（`HistoryProjector`）与视图，长耗时 I/O（模型请求、压缩、存储）在独立任务执行；历史投影同时维护结构化 `todos`，直接从成功的 `todo` 工具结果更新并投影到 `SessionRuntime`。
+* **`RegistryActor`** 串行管理会话打开、创建、删除（占位挡新请求 → 排空 → 删存储）与项目移除（确认空闲 → 停会话 → 断目录 MCP）。会话缓存目标容量 16，忙碌会话可临时超限。模型目录按保存顺序通知会话，打开或创建期间错过的更新在交付会话前补发。
+* **`SessionActor`** 串行维护单会话回合（`TurnLifecycle`）、后台任务、内存历史投影（`HistoryProjector`）与视图。模型请求、压缩、存储在独立任务执行。`todo` 调用成功落盘后，历史投影将该工具项的结构化待办同步到 `SessionRuntime.todos`。
 * **`McpActor` & 停机**：独占连接槽位表；停机顺序严格为「排空应用请求 → 并发停止会话 → 取消并等待 MCP 当前及已撤销连接」。
 * **`StreamHub` 与 `ConfigEpoch`**：`StreamHub` 是流事件的唯一焦点过滤、分类与限流点，在单一临界区内分配全局 `revision` 并 `try_reserve` 投递（高吞吐流式事件为生命周期控制帧预留缓冲余量）；`ConfigEpoch` 在任一持久化配置变化时单调递增，使活跃会话、子代理与 MCP 连接共用同一失效信号并广播 `ContextInvalidated`，前缀缓存在下一次请求重新加载。满载处理遵循[已确认的取舍](decisions.md)。
 * **桌面端单一来源**（`crates/desktop/src/`）：`bridge/` 统一收口全部 `EmbeddedServer` 调用，桌面端先处理 RPC 回执，等待基线期间流帧留在 `StreamHub` 的有界通道中，基线就绪后由 `Bridge` 直接读取，`BridgeQueue` 缓存 RPC 结果并合并两类事件的唤醒；`state/` 对齐后端 `revision` 并复用 `app_core::identity::APP_NAME`、`app_core::workspace_key` 与 `protocol::BuiltinToolName`，其中 `BackendMirror` 保存后端镜像、`UiViewState` 保存视图临时状态、`PendingRequests` 统一保存进行中动作、请求序号、完成队列与错误，全部 Settings 保存完成前阻止关闭弹窗；视图回调统一经 `ui/dispatch` 触发操作；`SessionRuntime.todos` 与历史工具项中的结构化 `todos` 是 todo 的唯一来源，后端已处理 ANSI 控制序列，桌面不再解析参数 JSON 或重复剥离 ANSI；`bootstrap_load` 处于错误态时停止消费流帧，仅走重试或 `Ctrl+R` 重建基线；配置校验收口在后端。
