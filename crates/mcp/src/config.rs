@@ -196,9 +196,9 @@ impl ServerConfig {
                 }
                 let mut seen_headers = std::collections::HashSet::with_capacity(headers.len());
                 for (key, value) in headers {
-                    let name = reqwest::header::HeaderName::from_bytes(key.as_bytes()).map_err(|error| {
-                        McpError::new(format!("MCP 服务器 {id} 请求头名称无效（{key}）：{error}"))
-                    })?;
+                    // A malformed key may contain an entire pasted Authorization header.
+                    let name = reqwest::header::HeaderName::from_bytes(key.as_bytes())
+                        .map_err(|error| McpError::new(format!("MCP 服务器 {id} 请求头名称无效：{error}")))?;
                     if !seen_headers.insert(name) {
                         return Err(McpError::new(format!("MCP 服务器 {id} 请求头名称重复（{key}）。")));
                     }
