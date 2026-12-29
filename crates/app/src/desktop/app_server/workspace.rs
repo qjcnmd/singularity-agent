@@ -27,25 +27,28 @@ impl AppServer {
     async fn request_bootstrap(&self, kind: SnapshotKind) -> Result<AppBootstrap, RpcError> {
         self.services.hub.reset_focus();
         let app = Arc::clone(&self.services);
-        self.request(move |actor, reply| {
-            let sessions = actor.sessions().cloned().collect();
-            actor.publish(reply, async move { app.bootstrap_snapshot(sessions, kind).await });
-        })
-        .await
+        self.registry
+            .request(move |actor, reply| {
+                let sessions = actor.sessions().cloned().collect();
+                actor.publish(reply, async move { app.bootstrap_snapshot(sessions, kind).await });
+            })
+            .await
     }
 
     pub async fn add_workspace(&self, root: String) -> Result<Workspace, RpcError> {
         let store = self.services.store.clone();
         let workspace =
             blocking(move || store.add_workspace(Path::new(&root))).await.map_err(storage_error)?;
-        self.request(move |actor, reply| actor.publish_snapshot(workspace, reply)).await
+        self.registry.request(move |actor, reply| actor.publish_snapshot(workspace, reply)).await
     }
 
     pub async fn remove_workspace(&self, workspace_root: &str) -> Result<(), RpcError> {
         let app = Arc::clone(&self.services);
         let root = workspace_root.to_owned();
         let workspace = blocking(move || app.workspace(&root)).await?;
-        self.request(move |actor, reply| actor.remove_workspace(workspace.root, reply)).await
+        self.registry
+            .request(move |actor, reply| actor.remove_workspace(workspace.root, reply))
+            .await
     }
 
     pub async fn list_skills(
@@ -54,7 +57,7 @@ impl AppServer {
         refresh: bool,
     ) -> Result<protocol::SkillCatalog, RpcError> {
         if refresh {
-            self.invalidate_session_prefixes(None).await?;
+            self.registry.invalidate_prefixes(None).await?;
         }
         let app = Arc::clone(&self.services);
         blocking(move || app.skills(&workspace_root)).await
@@ -129,7 +132,7 @@ impl AppServer {
         content: String,
     ) -> Result<protocol::TextDocument, RpcError> {
         let doc = self.instructions(workspace_root, Some(content)).await?;
-        self.invalidate_session_prefixes(None).await?;
+        self.registry.invalidate_prefixes(None).await?;
         Ok(doc)
     }
 

@@ -15,10 +15,9 @@ use crate::startup::AppServices;
 use agent::{agent::UserInput, session::SessionError};
 use model::{ModelConfigManager, ProviderError};
 use protocol::{ProviderConfigurationInput, RpcError, SessionReadResult};
-use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use self::registry::{Command, RegistryActor, WorkspaceCheck};
+use self::registry::{Registry, WorkspaceCheck};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkspaceAccess {
@@ -34,8 +33,7 @@ enum CatalogChange {
 
 pub struct AppServer {
     services: Arc<AppServices>,
-    registry: mpsc::UnboundedSender<Command>,
-    registry_stopped: CancellationToken,
+    registry: Registry,
     shutdown: CancellationToken,
 }
 
@@ -50,30 +48,15 @@ impl AppServices {
 impl AppServer {
     pub(crate) fn new(services: AppServices) -> Self {
         let services = Arc::new(services);
-        let (registry, inbox) = mpsc::unbounded_channel();
-        let registry_stopped = CancellationToken::new();
-        tokio::spawn(RegistryActor::run(Arc::clone(&services), inbox, registry_stopped.clone()));
         Self {
+            registry: Registry::spawn(Arc::clone(&services)),
             services,
-            registry,
-            registry_stopped,
             shutdown: CancellationToken::new(),
         }
     }
 
     pub(crate) fn cancel_requests(&self) {
         self.shutdown.cancel();
-    }
-
-    async fn request<T: Send + 'static>(
-        &self,
-        action: impl FnOnce(&mut RegistryActor, oneshot::Sender<Result<T, RpcError>>) + Send + 'static,
-    ) -> Result<T, RpcError> {
-        let (reply, response) = oneshot::channel();
-        self.registry
-            .send(Command::Apply(Box::new(move |actor| action(actor, reply))))
-            .map_err(|_| stopping())?;
-        response.await.map_err(|_| stopping())?
     }
 
     pub fn set_focused_session(&self, session_id: Option<String>, focus_seq: Option<u64>) {
@@ -104,7 +87,7 @@ impl AppServer {
     ) -> Result<Vec<protocol::McpServerState>, RpcError> {
         let cwd = self.mcp_directory(workspace_root).await?;
         let servers = self.services.mcp.save(server, &cwd).await.map_err(RpcError::new)?;
-        self.invalidate_session_prefixes(None).await?;
+        self.registry.invalidate_prefixes(None).await?;
         Ok(servers)
     }
 
@@ -115,7 +98,7 @@ impl AppServer {
     ) -> Result<Vec<protocol::McpServerState>, RpcError> {
         let cwd = self.mcp_directory(workspace_root).await?;
         let servers = self.services.mcp.remove(server_id, &cwd).await.map_err(RpcError::new)?;
-        self.invalidate_session_prefixes(None).await?;
+        self.registry.invalidate_prefixes(None).await?;
         Ok(servers)
     }
 
@@ -127,23 +110,8 @@ impl AppServer {
         let cwd = self.mcp_directory(workspace_root).await?;
         let result = self.services.mcp.reconnect(server_id, &cwd, &self.shutdown).await;
         // A failed reconnect may already have retired the old tool set.
-        self.invalidate_session_prefixes(None).await?;
+        self.registry.invalidate_prefixes(None).await?;
         result.map_err(RpcError::new)
-    }
-
-    async fn invalidate_session_prefixes(
-        &self,
-        catalog: Option<&protocol::RedactedModelCatalog>,
-    ) -> Result<(), RpcError> {
-        let catalog = catalog.cloned().map(Arc::new);
-        self.services.config_epoch.bump();
-        self.request(move |actor, reply| {
-            for conversation in actor.sessions() {
-                conversation.invalidate_prefix(catalog.clone());
-            }
-            let _ = reply.send(Ok(()));
-        })
-        .await
     }
 
     pub async fn subagent_settings(
@@ -159,7 +127,7 @@ impl AppServer {
                 .await
                 .map_err(RpcError::new)?;
         if saving {
-            self.invalidate_session_prefixes(None).await?;
+            self.registry.invalidate_prefixes(None).await?;
         }
         Ok(options)
     }
@@ -207,27 +175,27 @@ impl AppServer {
     ) -> Result<protocol::ModelCatalogResult, RpcError> {
         let models = Arc::clone(&self.services.models);
         let hub = Arc::clone(&self.services.hub);
-        let result = self
+        let registry = self.registry.clone();
+        self.registry
             .request(move |actor, reply| {
                 actor.publish(reply, async move {
                     let catalog = blocking(move || operation(&models)).await.map_err(RpcError::new)?;
-                    let revision = if change.is_some() {
-                        hub.next_revision()
+                    // Publish in commit order even if the caller is dropped or resumes out of order.
+                    let revision = if let Some(change) = change {
+                        let revision = hub.next_revision();
+                        let updated = match change {
+                            CatalogChange::Providers => Some(&catalog),
+                            CatalogChange::WebSearch => None,
+                        };
+                        registry.invalidate_prefixes(updated).await?;
+                        revision
                     } else {
                         hub.revision()
                     };
                     Ok(protocol::ModelCatalogResult { catalog, revision })
                 });
             })
-            .await?;
-        if let Some(change) = change {
-            let catalog = match change {
-                CatalogChange::Providers => Some(&result.catalog),
-                CatalogChange::WebSearch => None,
-            };
-            self.invalidate_session_prefixes(catalog).await?;
-        }
-        Ok(result)
+            .await
     }
 
     pub async fn discover_models(
@@ -268,6 +236,7 @@ impl AppServer {
         })
         .await?;
         let (_session, started) = self
+            .registry
             .request(move |actor, reply| {
                 actor.start(root, selection, disabled_modules, input, reply);
             })
@@ -294,7 +263,7 @@ impl AppServer {
     ) -> Result<Arc<Conversation>, RpcError> {
         let id = session_id.to_owned();
         let (session, workspace_check) =
-            self.request(move |actor, reply| actor.open(id, workspace_access, reply)).await?;
+            self.registry.request(move |actor, reply| actor.open(id, workspace_access, reply)).await?;
         if workspace_access == WorkspaceAccess::RequireRegistered
             && workspace_check == WorkspaceCheck::NeedsCheck
         {
@@ -308,6 +277,7 @@ impl AppServer {
     pub async fn trim_memory(&self, aggressive: bool) {
         let focused = self.services.hub.focused_session();
         let _ = self
+            .registry
             .request(move |actor, reply| {
                 actor.trim_idle(focused.as_deref(), aggressive);
                 let _ = reply.send(Ok(()));
@@ -321,8 +291,7 @@ impl AppServer {
 
     pub async fn shutdown(&self) {
         self.cancel_requests();
-        let _ = self.registry.send(Command::Shutdown);
-        self.registry_stopped.cancelled().await;
+        self.registry.shutdown().await;
         self.services.mcp.shutdown().await;
     }
 }

@@ -28,6 +28,7 @@ impl AppServer {
     ) -> Result<T, RpcError> {
         let id = session_id.to_owned();
         let conversation = self
+            .registry
             .request(move |actor, reply| {
                 let _ = reply.send(actor.cached(&id));
             })
@@ -55,7 +56,7 @@ impl AppServer {
 
     pub async fn delete_session(&self, session_id: &str) -> Result<(), RpcError> {
         let id = session_id.to_owned();
-        self.request(move |actor, reply| actor.delete(id, reply)).await
+        self.registry.request(move |actor, reply| actor.delete(id, reply)).await
     }
 
     pub async fn changed_files(&self, workspace_root: String) -> Result<Vec<ChangedFile>, RpcError> {

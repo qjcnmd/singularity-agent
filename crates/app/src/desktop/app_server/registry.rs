@@ -38,7 +38,53 @@ pub(super) type StartedSession = (
     oneshot::Receiver<Result<protocol::SessionStartResult, ConversationError>>,
 );
 
-pub(super) enum Command {
+#[derive(Clone)]
+pub(super) struct Registry {
+    sender: mpsc::UnboundedSender<Command>,
+    stopped: CancellationToken,
+}
+
+impl Registry {
+    pub(super) fn spawn(services: Arc<AppServices>) -> Self {
+        let (sender, inbox) = mpsc::unbounded_channel();
+        let stopped = CancellationToken::new();
+        tokio::spawn(RegistryActor::run(services, inbox, stopped.clone()));
+        Self { sender, stopped }
+    }
+
+    pub(super) async fn request<T: Send + 'static>(
+        &self,
+        action: impl FnOnce(&mut RegistryActor, Reply<T>) + Send + 'static,
+    ) -> Result<T, RpcError> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(Command::Apply(Box::new(move |actor| action(actor, reply))))
+            .map_err(|_| stopping())?;
+        response.await.map_err(|_| stopping())?
+    }
+
+    pub(super) async fn invalidate_prefixes(
+        &self,
+        catalog: Option<&protocol::RedactedModelCatalog>,
+    ) -> Result<(), RpcError> {
+        let catalog = catalog.cloned().map(Arc::new);
+        self.request(move |actor, reply| {
+            actor.services.config_epoch.bump();
+            for conversation in actor.sessions() {
+                conversation.invalidate_prefix(catalog.clone());
+            }
+            let _ = reply.send(Ok(()));
+        })
+        .await
+    }
+
+    pub(super) async fn shutdown(&self) {
+        let _ = self.sender.send(Command::Shutdown);
+        self.stopped.cancelled().await;
+    }
+}
+
+enum Command {
     Apply(Action),
     Shutdown,
 }
@@ -130,7 +176,7 @@ pub(super) struct RegistryActor {
 }
 
 impl RegistryActor {
-    pub(super) async fn run(
+    async fn run(
         services: Arc<AppServices>,
         mut inbox: mpsc::UnboundedReceiver<Command>,
         finished: CancellationToken,
@@ -270,7 +316,7 @@ impl RegistryActor {
 
     fn evict_cached_slot(&mut self, id: String) -> usize {
         let Some(SessionSlot::Cached(entry)) = self.slots.remove(&id) else {
-            return 0;
+            unreachable!("only cached sessions can be selected for eviction");
         };
         let evicted_bytes = entry.session.retained_bytes();
         self.slots.insert(
