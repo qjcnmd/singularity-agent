@@ -209,9 +209,11 @@ impl SubagentConfig {
         parent: &ModelSelection,
         disabled: &[String],
         models: &ModelConfigManager,
-        servers: Vec<String>,
+        mut servers: Vec<String>,
         interactive_ui: bool,
     ) -> Result<Delegation, String> {
+        // The editor keeps malformed IDs for repair. Only server names may enter a tool schema.
+        servers.retain(|id| mcp::is_server_id(id));
         let mut options = build_options(models, servers);
         if !interactive_ui {
             let todo = BuiltinToolName::Todo.module_id().expect("todo module id");

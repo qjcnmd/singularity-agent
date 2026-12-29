@@ -5,6 +5,7 @@ mod result;
 #[cfg(test)]
 mod tests;
 
+pub use config::is_server_id;
 pub use result::{McpDiscovery, McpError, McpServerDiscovery, McpTool, McpToolResult};
 
 use actor::{Command, McpActor, ServerFilter};

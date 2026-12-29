@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     McpError,
     client::{Connection, RunningConnection},
-    config::{self, Configuration, Entry, ServerConfig},
+    config::{self, Configuration, Entry, ServerConfig, ValidatedServer},
     result::{DiscoveredServer, DiscoveryRequest, DiscoveryResult, ReconnectSender},
 };
 
@@ -163,8 +163,9 @@ impl McpActor {
                 let result = tokio::task::spawn_blocking(move || {
                     let mut config = config::read(&home)?;
                     if let Some(server) = server {
-                        let resolved = config::resolve_reuse(config.servers.get(&updated_id), server)?;
-                        resolved.validate(&updated_id)?;
+                        let previous = config.servers.get(&updated_id);
+                        let resolved =
+                            server.validate(&updated_id, config::Credentials::Submitted { previous })?;
                         config.servers.insert(updated_id, Entry::Valid(resolved));
                     } else {
                         config.servers.remove(&updated_id).ok_or_else(McpError::not_found)?;
@@ -275,7 +276,7 @@ impl McpActor {
         }
     }
 
-    fn slot(&mut self, key: SlotKey, cwd: PathBuf, config: ServerConfig, initial: Status) -> &Slot {
+    fn slot(&mut self, key: SlotKey, cwd: PathBuf, server: ValidatedServer, initial: Status) -> &Slot {
         self.slots.entry(key.clone()).or_insert_with(|| {
             let wait_for = self.closing.get(&key).cloned().unwrap_or_default();
             let (requests, inbox) = mpsc::unbounded_channel();
@@ -284,8 +285,7 @@ impl McpActor {
             let closed = CancellationToken::new();
             let done = closed.clone().drop_guard();
             let signal = cancel.clone();
-            let config = Arc::new(config);
-            let server = Arc::clone(&config);
+            let config = Arc::clone(&server.config);
             let reconnect = requests.clone();
             self.workers.spawn(async move {
                 let _done = done;
@@ -315,11 +315,11 @@ impl McpActor {
     fn state(&self, workspace: WorkspaceKey, id: &str, entry: &Entry) -> McpServerState {
         let connection = match entry {
             Entry::Invalid { error, .. } => McpConnectionState::Failed { error: error.to_string() },
-            Entry::Valid(config) => {
+            Entry::Valid(server) => {
                 let key = SlotKey { workspace, server_id: id.to_owned() };
                 self.slots
                     .get(&key)
-                    .filter(|slot| slot.config.as_ref() == config)
+                    .filter(|slot| slot.config == server.config)
                     .map_or(McpConnectionState::NotConnected, Slot::connection_state)
             }
         };
@@ -337,7 +337,7 @@ async fn read(home: &Path) -> Result<Configuration, McpError> {
 async fn connection_worker(
     id: String,
     cwd: PathBuf,
-    config: Arc<ServerConfig>,
+    config: ValidatedServer,
     mut inbox: mpsc::UnboundedReceiver<DiscoveryRequest>,
     reconnect: ReconnectSender,
     status: watch::Sender<Status>,
@@ -400,7 +400,7 @@ async fn connection_worker(
 async fn discover(
     id: &str,
     cwd: &Path,
-    config: &Arc<ServerConfig>,
+    config: &ValidatedServer,
     session: &mut Option<RunningConnection>,
     reconnect: &ReconnectSender,
     cancel: &CancellationToken,
@@ -408,7 +408,7 @@ async fn discover(
 ) -> Option<Result<DiscoveredServer, McpError>> {
     let current = match session {
         Some(current) => current,
-        None => match Connection::connect(cwd, Arc::clone(config), cancel, signal).await {
+        None => match Connection::connect(cwd, config, cancel, signal).await {
             Ok(connected) => session.insert(connected),
             Err(error) => return Some(Err(error)),
         },

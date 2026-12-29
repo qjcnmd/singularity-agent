@@ -282,12 +282,19 @@ impl McpServerDiscovery {
     pub(crate) fn from_result(result: DiscoveryResult) -> Self {
         match result {
             Ok(server) => server.into_discovery(),
-            Err((id, error)) => Self {
-                prompt: Some(format!("Unavailable MCP server {id}:\n{error}")),
-                id,
-                tools: Vec::new(),
-                error: Some(error.to_string()),
-            },
+            Err((id, error)) => {
+                let label = if crate::is_server_id(&id) {
+                    &id
+                } else {
+                    "[invalid name]"
+                };
+                Self {
+                    prompt: Some(format!("Unavailable MCP server {label}:\n{error}")),
+                    id,
+                    tools: Vec::new(),
+                    error: Some(error.to_string()),
+                }
+            }
         }
     }
 }

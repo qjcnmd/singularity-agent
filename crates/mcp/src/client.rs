@@ -1,4 +1,7 @@
-use crate::{McpError, config::ServerConfig};
+use crate::{
+    McpError,
+    config::{ServerConfig, ValidatedServer},
+};
 use protocol::McpTransportConfig;
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
@@ -119,7 +122,7 @@ impl Connection {
 
     pub(crate) async fn connect(
         cwd: &Path,
-        config: Arc<ServerConfig>,
+        server: &ValidatedServer,
         cancel: &CancellationToken,
         signal: &CancellationToken,
     ) -> Result<RunningConnection, McpError> {
@@ -130,6 +133,7 @@ impl Connection {
             .map_err(|()| McpError::new(format!("MCP 项目目录无法转换为文件 URI：{}", cwd.display())))?
             .to_string();
         let handler = Handler { root };
+        let config = &server.config;
         let startup = Duration::from_secs(config.startup_timeout_sec);
         let (result, stderr) = match &config.transport {
             McpTransportConfig::Stdio { command, args, cwd: configured_cwd, env } => {
@@ -143,11 +147,11 @@ impl Connection {
                 let res = connect_stdio(cwd, handler, &stderr_capture, stdio, startup, cancel, signal).await;
                 (res, Some(stderr_capture))
             }
-            McpTransportConfig::Http { url, headers } => {
+            McpTransportConfig::Http { url, .. } => {
                 let res = tokio::select! {
                     biased;
                     () = either_cancelled(cancel, signal) => Err(McpError::new("MCP 连接已取消。")),
-                    res = tokio::time::timeout(startup, connect_http(handler, url, headers)) => {
+                    res = tokio::time::timeout(startup, connect_http(handler, url, server)) => {
                         res.unwrap_or_else(|_| {
                             Err(McpError::new(format!("MCP 初始化超过 {} 秒。", config.startup_timeout_sec)))
                         })
@@ -170,7 +174,7 @@ impl Connection {
         let connection = Arc::new(Self {
             peer: service.peer().clone(),
             stderr,
-            config,
+            config: Arc::clone(config),
         });
         Ok(RunningConnection { connection, service })
     }
@@ -428,22 +432,11 @@ fn shared_http_client() -> Result<reqwest::Client, McpError> {
 async fn connect_http(
     handler: Handler,
     url: &str,
-    headers: &std::collections::BTreeMap<String, String>,
+    server: &ValidatedServer,
 ) -> Result<RunningService<RoleClient, Handler>, McpError> {
     let client = shared_http_client()?;
-    let headers = headers
-        .iter()
-        .map(|(name, value)| {
-            let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
-                .map_err(|error| McpError::new(format!("MCP 请求头名称无效（{name}）：{error}")))?;
-            let mut header_value = reqwest::header::HeaderValue::from_str(value)
-                .map_err(|error| McpError::new(format!("MCP 请求头值无效（{name}）：{error}")))?;
-            header_value.set_sensitive(true);
-            Ok((header_name, header_value))
-        })
-        .collect::<Result<_, McpError>>()?;
-    let mut transport_config =
-        StreamableHttpClientTransportConfig::with_uri(url.to_owned()).custom_headers(headers);
+    let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.to_owned())
+        .custom_headers(server.http_headers.clone());
     // 会话过期也直接报告调用失败，不能由 SDK 重放可能有副作用的工具。
     transport_config.reinit_on_expired_session = false;
     let transport = StreamableHttpClientTransport::with_client(client, transport_config);

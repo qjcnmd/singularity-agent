@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use protocol::McpTransportConfig;
 use serde_json::json;
 
-use crate::config::ServerConfig;
+use crate::config::{Credentials, ServerConfig};
 
 #[test]
 fn server_config_serde_defaults_roundtrips_and_rejects_invalid_fields() {
@@ -39,14 +39,14 @@ fn server_config_serde_defaults_roundtrips_and_rejects_invalid_fields() {
         },
     };
     for config in [full_stdio, full_http] {
-        config.validate("test").expect("valid configuration");
+        config.clone().validate("test", Credentials::OnDisk).expect("valid configuration");
         for (startup_timeout_sec, tool_timeout_sec) in [(0, 1), (1, 0)] {
             let invalid = ServerConfig {
                 startup_timeout_sec,
                 tool_timeout_sec,
                 ..config.clone()
             };
-            assert!(invalid.validate("test").is_err());
+            assert!(invalid.validate("test", Credentials::OnDisk).is_err());
         }
         let mut encoded = serde_json::to_value(&config).expect("serialize ServerConfig");
         let parsed: ServerConfig = serde_json::from_value(encoded.clone()).expect("roundtrip ServerConfig");
@@ -63,7 +63,7 @@ fn server_config_serde_defaults_roundtrips_and_rejects_invalid_fields() {
         "headers": { "X-Api-Key": "first", "x-api-key": "second" }
     }))
     .expect("HTTP configuration");
-    assert!(duplicate.validate("test").is_err());
+    assert!(duplicate.validate("test", Credentials::OnDisk).is_err());
 
     for invalid in [
         json!({ "type": "stdio", "command": "node", "startupTimeoutSec": null }),
@@ -585,6 +585,8 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
                 "startupTimeoutSec": 10,
                 "toolTimeoutSec": 20
             },
+            "shortcut": { "type": "http", "url": "https:/alice:shortcut-secret@mcp.example.com/" },
+            "Authorization: Bearer id-secret": { "type": "http", "url": false },
             "broken": { "type": "stdio", "command": 123 },
             "badheaders": { "type": "http", "url": "https://example.com", "headers": "Bearer header-secret" },
             "badenv": { "type": "stdio", "command": "node", "env": "API_KEY=env-secret" },
@@ -602,6 +604,7 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
     let serialized = serde_json::to_string(&states).expect("serialize states");
     for leaked in [
         "topsecret",
+        "shortcut-secret",
         "querysecret",
         "bearer-secret",
         "trace-value",
@@ -610,7 +613,16 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
     ] {
         assert!(!serialized.contains(leaked), "RPC state leaked `{leaked}`: {serialized}");
     }
-    let malformed = ["broken", "badheaders", "badenv", "badname", "badurl", "unparsed"].map(str::to_owned);
+    let malformed = [
+        "broken",
+        "badheaders",
+        "badenv",
+        "badname",
+        "badurl",
+        "unparsed",
+        "Authorization: Bearer id-secret",
+    ]
+    .map(str::to_owned);
     let discovery = manager.discover_only(&ws, &tokio_util::sync::CancellationToken::new(), &malformed).await;
     assert_eq!(discovery.servers.len(), malformed.len());
     for server in discovery.servers {
@@ -658,6 +670,10 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
         assert!(error.to_string().contains("重新填写凭据"));
     }
 
+    let shortcut = states.iter().find(|s| s.server.server_id == "shortcut").unwrap();
+    assert!(!format!("{shortcut:?}").contains("shortcut-secret"));
+    manager.save(shortcut.server.clone(), &ws).await.expect("reuse URL credentials");
+
     let mut same_origin = remote.server.clone();
     if let McpTransportConfig::Http { url, .. } = &mut same_origin.transport {
         *url = url.replace("/rpc", ":443/v2");
@@ -669,6 +685,7 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
     let disk: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(home.join("mcp.json")).expect("read disk"))
             .expect("parse disk");
+    assert_eq!(disk["mcpServers"]["shortcut"]["url"], raw["mcpServers"]["shortcut"]["url"]);
     for id in &malformed {
         assert_eq!(disk["mcpServers"][id], raw["mcpServers"][id], "preserve invalid entry {id}");
     }

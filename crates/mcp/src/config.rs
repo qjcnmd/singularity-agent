@@ -2,9 +2,15 @@
 
 use crate::McpError;
 use protocol::{MCP_REDACTED_SECRET, McpServerInput, McpTransportConfig};
+use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{borrow::Cow, collections::BTreeMap, path::Path};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::Arc,
+};
 
 const DEFAULT_STARTUP_TIMEOUT_SEC: u64 = 30;
 const DEFAULT_TOOL_TIMEOUT_SEC: u64 = 120;
@@ -15,8 +21,20 @@ pub(crate) struct Configuration {
     pub(crate) servers: BTreeMap<String, Entry>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Credentials<'a> {
+    OnDisk,
+    Submitted { previous: Option<&'a Entry> },
+}
+
+#[derive(Clone)]
+pub(crate) struct ValidatedServer {
+    pub(crate) config: Arc<ServerConfig>,
+    pub(crate) http_headers: HashMap<HeaderName, HeaderValue>,
+}
+
 pub(crate) enum Entry {
-    Valid(ServerConfig),
+    Valid(ValidatedServer),
     Invalid { raw: Value, error: McpError },
 }
 
@@ -24,9 +42,9 @@ impl Serialize for Entry {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             // Keep the on-disk field order of serde_json::Map for both valid and malformed entries.
-            Self::Valid(server) => {
-                serde_json::to_value(server).map_err(serde::ser::Error::custom)?.serialize(serializer)
-            }
+            Self::Valid(server) => serde_json::to_value(server.config.as_ref())
+                .map_err(serde::ser::Error::custom)?
+                .serialize(serializer),
             Self::Invalid { raw, .. } => raw.serialize(serializer),
         }
     }
@@ -36,8 +54,8 @@ impl Entry {
     fn parse(id: &str, raw: Value) -> Self {
         let parsed = ServerConfig::deserialize(&raw)
             // Serde type errors can quote credentials verbatim in the discovery prompt.
-            .map_err(|_| McpError::new(format!("MCP 服务器 {id} 的配置字段无效。")))
-            .and_then(|server| server.validate(id).map(|()| server));
+            .map_err(|_| McpError::new("MCP 服务器的配置字段无效。"))
+            .and_then(|server| server.validate(id, Credentials::OnDisk));
         match parsed {
             Ok(server) => Self::Valid(server),
             Err(error) => Self::Invalid {
@@ -49,7 +67,7 @@ impl Entry {
 
     pub(crate) fn valid(&self) -> Option<&ServerConfig> {
         match self {
-            Self::Valid(server) => Some(server),
+            Self::Valid(server) => Some(&server.config),
             Self::Invalid { .. } => None,
         }
     }
@@ -57,7 +75,7 @@ impl Entry {
     /// Recover editable fields and stored credentials together, even for an invalid entry.
     fn form_values(&self) -> Cow<'_, ServerConfig> {
         match self {
-            Self::Valid(server) => Cow::Borrowed(server),
+            Self::Valid(server) => Cow::Borrowed(&server.config),
             Self::Invalid { raw, .. } => Cow::Owned(ServerConfig {
                 startup_timeout_sec: raw
                     .get("startupTimeoutSec")
@@ -149,6 +167,10 @@ fn take_timeout<E: serde::de::Error>(
         .map(|v| v.unwrap_or(default))
 }
 
+pub fn is_server_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
 impl ServerConfig {
     pub(crate) fn from_input(input: McpServerInput) -> (String, Self) {
         let server = Self {
@@ -159,16 +181,19 @@ impl ServerConfig {
         (input.server_id, server)
     }
 
-    pub(crate) fn validate(&self, id: &str) -> Result<(), McpError> {
-        if id.is_empty()
-            || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        {
+    pub(crate) fn validate(
+        mut self,
+        id: &str,
+        credentials: Credentials<'_>,
+    ) -> Result<ValidatedServer, McpError> {
+        if !is_server_id(id) {
             return Err(McpError::new("MCP 名称只能包含英文字母、数字、下划线和连字符。"));
         }
         if self.startup_timeout_sec == 0 || self.tool_timeout_sec == 0 {
             return Err(McpError::new("MCP 超时必须大于零秒。"));
         }
-        match &self.transport {
+        let mut http_headers = HashMap::new();
+        match &mut self.transport {
             McpTransportConfig::Stdio { command, args, cwd, env } => {
                 if command.trim().is_empty()
                     || command.contains('\0')
@@ -178,6 +203,19 @@ impl ServerConfig {
                 }
                 if cwd.as_ref().is_some_and(|cwd| cwd.trim().is_empty() || cwd.contains('\0')) {
                     return Err(McpError::new("MCP 工作目录无效。"));
+                }
+                if let Credentials::Submitted { previous } = credentials
+                    && env.values().any(|value| value == MCP_REDACTED_SECRET)
+                {
+                    let saved = previous.ok_or_else(missing_credential)?.form_values();
+                    let McpTransportConfig::Stdio { env: stored, .. } = &saved.transport else {
+                        return Err(missing_credential());
+                    };
+                    for (key, value) in env.iter_mut() {
+                        if value == MCP_REDACTED_SECRET {
+                            value.clone_from(stored.get(key).ok_or_else(missing_credential)?);
+                        }
+                    }
                 }
                 if env
                     .iter()
@@ -194,21 +232,23 @@ impl ServerConfig {
                         "MCP 服务器 {id} 地址必须是有效的 HTTP 或 HTTPS URL。"
                     )));
                 }
-                let mut seen_headers = std::collections::HashSet::with_capacity(headers.len());
+                if let Credentials::Submitted { previous } = credentials {
+                    reuse_http(previous, &parsed, url, headers)?;
+                }
                 for (key, value) in headers {
                     // A malformed key may contain an entire pasted Authorization header.
-                    let name = reqwest::header::HeaderName::from_bytes(key.as_bytes())
+                    let name = HeaderName::from_bytes(key.as_bytes())
                         .map_err(|error| McpError::new(format!("MCP 服务器 {id} 请求头名称无效：{error}")))?;
-                    if !seen_headers.insert(name) {
-                        return Err(McpError::new(format!("MCP 服务器 {id} 请求头名称重复（{key}）。")));
+                    let mut value = HeaderValue::from_str(value)
+                        .map_err(|error| McpError::new(format!("MCP 服务器 {id} 请求头值无效：{error}")))?;
+                    value.set_sensitive(true);
+                    if http_headers.insert(name, value).is_some() {
+                        return Err(McpError::new(format!("MCP 服务器 {id} 请求头名称重复。")));
                     }
-                    reqwest::header::HeaderValue::from_str(value).map_err(|error| {
-                        McpError::new(format!("MCP 服务器 {id} 请求头值无效（{key}）：{error}"))
-                    })?;
                 }
             }
         }
-        Ok(())
+        Ok(ValidatedServer { config: Arc::new(self), http_headers })
     }
 
     pub(crate) fn redact(&self, mut error: String) -> String {
@@ -241,84 +281,39 @@ impl ServerConfig {
     }
 }
 
-/// Replaces RPC placeholders with stored credentials; explicit new values are kept.
-pub(crate) fn resolve_reuse(
-    old: Option<&Entry>,
-    mut incoming: ServerConfig,
-) -> Result<ServerConfig, McpError> {
-    let Some(old) = old.map(Entry::form_values) else {
-        if placeholder_field(&incoming.transport).is_some() {
-            return Err(McpError::new("凭据占位符没有可复用的原值，请填写实际值。"));
-        }
-        return Ok(incoming);
-    };
-    match (&mut incoming.transport, &old.transport) {
-        (McpTransportConfig::Stdio { env, .. }, McpTransportConfig::Stdio { env: old_env, .. }) => {
-            for (key, value) in env.iter_mut() {
-                if value == MCP_REDACTED_SECRET {
-                    *value = old_env.get(key).cloned().ok_or_else(|| {
-                        McpError::new(format!("环境变量 {key} 未提供新值，且原配置没有可复用的值。"))
-                    })?;
-                }
-            }
-        }
-        (
-            McpTransportConfig::Http { url, headers },
-            McpTransportConfig::Http { url: old_url, headers: old_headers },
-        ) => {
-            let reuse_url = protocol::url_has_redacted_credentials(url);
-            if (reuse_url || headers.values().any(|value| value == MCP_REDACTED_SECRET))
-                && !matches!(
-                    (reqwest::Url::parse(old_url), reqwest::Url::parse(url)),
-                    (Ok(old), Ok(new)) if old.origin() == new.origin()
-                )
-            {
-                return Err(McpError::new("更改 MCP 服务地址时，请重新填写凭据。"));
-            }
-            if reuse_url {
-                *url = protocol::restore_redacted_url_credentials(old_url, url).ok_or_else(|| {
-                    McpError::new("MCP 地址中的凭据占位符没有可复用的原值，请重新填写地址。")
-                })?;
-            }
-            for (key, value) in headers.iter_mut() {
-                if value == MCP_REDACTED_SECRET {
-                    let previous = old_headers.get(key).or_else(|| {
-                        old_headers
-                            .iter()
-                            .find(|(name, _)| name.eq_ignore_ascii_case(key))
-                            .map(|(_, value)| value)
-                    });
-                    *value = previous.cloned().ok_or_else(|| {
-                        McpError::new(format!("请求头 {key} 未提供新值，且原配置没有可复用的值。"))
-                    })?;
-                }
-            }
-        }
-        (transport, _) => {
-            if let Some(field) = placeholder_field(transport) {
-                return Err(McpError::new(format!("{field} 的占位符没有可复用的原值，请填写实际值。")));
-            }
-        }
-    }
-    Ok(incoming)
+fn missing_credential() -> McpError {
+    McpError::new("凭据占位符没有可复用的原值，请填写实际值。")
 }
 
-fn placeholder_field(transport: &McpTransportConfig) -> Option<String> {
-    match transport {
-        McpTransportConfig::Stdio { env, .. } => env
-            .iter()
-            .find(|(_, value)| value.as_str() == MCP_REDACTED_SECRET)
-            .map(|(key, _)| format!("环境变量 {key}")),
-        McpTransportConfig::Http { url, headers } => {
-            if protocol::url_has_redacted_credentials(url) {
-                return Some("MCP 地址凭据".into());
-            }
-            headers
-                .iter()
-                .find(|(_, value)| value.as_str() == MCP_REDACTED_SECRET)
-                .map(|(key, _)| format!("请求头 {key}"))
+fn reuse_http(
+    previous: Option<&Entry>,
+    target: &reqwest::Url,
+    url: &mut String,
+    headers: &mut BTreeMap<String, String>,
+) -> Result<(), McpError> {
+    let reuse_url = protocol::url_has_redacted_credentials(url);
+    if !reuse_url && !headers.values().any(|value| value == MCP_REDACTED_SECRET) {
+        return Ok(());
+    }
+    let saved = previous.ok_or_else(missing_credential)?.form_values();
+    let McpTransportConfig::Http { url: source, headers: stored } = &saved.transport else {
+        return Err(missing_credential());
+    };
+    if !reqwest::Url::parse(source).is_ok_and(|old| old.origin() == target.origin()) {
+        return Err(McpError::new("更改 MCP 服务地址时，请重新填写凭据。"));
+    }
+    if reuse_url {
+        *url = protocol::restore_redacted_url_credentials(source, url).ok_or_else(missing_credential)?;
+    }
+    for (key, value) in headers {
+        if value == MCP_REDACTED_SECRET {
+            let old = stored.get(key).or_else(|| {
+                stored.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)).map(|(_, value)| value)
+            });
+            value.clone_from(old.ok_or_else(missing_credential)?);
         }
     }
+    Ok(())
 }
 
 fn push_url_secrets(needles: &mut Vec<String>, url: &str) {
@@ -370,8 +365,8 @@ pub(crate) fn read(home: &Path) -> Result<Configuration, McpError> {
     let Value::Object(mut object) = root else {
         return Err(McpError::new("mcp.json 格式无效：顶层必须是对象。"));
     };
-    if let Some(unknown) = object.keys().find(|key| key.as_str() != "mcpServers") {
-        return Err(McpError::new(format!("mcp.json 包含未知字段：{unknown}")));
+    if object.keys().any(|key| key != "mcpServers") {
+        return Err(McpError::new("mcp.json 包含未知字段，顶层只允许 mcpServers。"));
     }
     let Some(raw_servers) = object.remove("mcpServers") else {
         return Ok(Configuration::default());

@@ -417,7 +417,7 @@ pub(crate) async fn load(
     if cancellation.is_cancelled() {
         return Err(AgentError::Aborted);
     }
-    let discovered = if let Some(ids) = allowed {
+    let mut discovered = if let Some(ids) = allowed {
         mcp.discover_only(cwd, cancellation, ids).await
     } else {
         let skipped_servers: Vec<String> = config
@@ -436,7 +436,7 @@ pub(crate) async fn load(
         CollaborationHint::None => SubagentInput::None,
         CollaborationHint::Root { .. } if !config.module_enabled("subagent") => SubagentInput::RootDisabled,
         CollaborationHint::Root { parent, active_agents } => {
-            let servers = discovered.configured.clone();
+            let servers = std::mem::take(&mut discovered.configured);
             let policy = tokio::task::spawn_blocking(move || {
                 super::subagent_config::SubagentConfig::open(&worker_config.instruction_home).load_delegation(
                     &parent,

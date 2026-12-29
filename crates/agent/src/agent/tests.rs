@@ -195,10 +195,18 @@ async fn subagent_defaults_are_visible_but_locked_overrides_do_not_reach_executi
         reasoning: Some("high".into()),
         ..parent.clone()
     };
-    let initial =
-        Delegation::load(home, &reasoning_parent, &["mcp:offline".into()], models, vec![], true).unwrap();
+    let initial = Delegation::load(
+        home,
+        &reasoning_parent,
+        &["mcp:offline".into()],
+        models,
+        vec!["usable".into(), "Authorization: Bearer id-secret".into()],
+        true,
+    )
+    .unwrap();
     let inherited = initial.resolve(&json!({"prompt":"task"})).unwrap();
     let schema = initial.schema();
+    assert!(schema.description.contains("usable") && !schema.description.contains("id-secret"));
     let fields = &schema.parameters_schema["properties"]["overrides"]["properties"];
     assert!(fields.get("model").is_some());
     assert!(fields.get("reasoning_effort").is_some());
