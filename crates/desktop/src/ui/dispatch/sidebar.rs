@@ -3,7 +3,6 @@ use std::time::Instant;
 use rune::TextEdit;
 
 use crate::state::prefs::clamp_sidebar_width;
-use crate::state::workspace::workspace_key;
 
 use super::{DesktopApp, RemovalDialog, RemovalTarget};
 
@@ -54,8 +53,7 @@ pub fn handle_sidebar(app: &mut DesktopApp, action: SidebarAction) {
             }
         }
         SidebarAction::RemoveWorkspace(root) => {
-            let key = workspace_key(&root);
-            if let Some(ws) = app.store.workspaces().iter().find(|w| workspace_key(&w.root) == key).cloned() {
+            if let Some(ws) = app.store.workspace(&root).cloned() {
                 app.dialog_enter.restart();
                 app.removal_dialog = Some(RemovalDialog {
                     target: RemovalTarget::Workspace(ws),

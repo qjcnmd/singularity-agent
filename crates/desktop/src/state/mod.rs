@@ -154,6 +154,15 @@ impl AppStore {
         self.backend.sync.bootstrap.as_ref().map_or(&[], |b| b.workspaces.as_slice())
     }
 
+    pub(crate) fn workspace(&self, root: &str) -> Option<&Workspace> {
+        let key = workspace_key(root);
+        self.workspaces().iter().find(|w| workspace_key(&w.root) == key)
+    }
+
+    pub(crate) fn selected_workspace(&self) -> Option<&Workspace> {
+        self.workspace(self.active_workspace()?)
+    }
+
     pub fn sessions_for_workspace(&self, root: &str) -> &[ThreadSummary] {
         let key = workspace_key(root);
         self.backend

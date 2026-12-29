@@ -10,6 +10,7 @@ use crate::theme::ThemeTokens;
 
 use super::sections::segmented;
 use crate::ui::activity_icons::ActivityIcon;
+use crate::ui::primitives::toggle_set;
 
 use super::widgets::page_frame;
 use super::{SettingsAction, SettingsSection, SettingsUi, lbl, settings_card, settings_error_retry};
@@ -35,12 +36,6 @@ fn option_label<'a>(store: &'a AppStore, field: Field, id: &'a str) -> &'a str {
         (Field::Instructions, "global-instructions") => "全局指令",
         (Field::Instructions, "project-instructions") => "项目指令",
         _ => id,
-    }
-}
-
-fn toggle<T: Ord + Clone>(set: &mut BTreeSet<T>, value: T) {
-    if !set.remove(&value) {
-        set.insert(value);
     }
 }
 
@@ -71,7 +66,7 @@ fn inherited(store: &AppStore, field: Field, ids: &[String]) -> BTreeSet<String>
 fn model_section<S: 'static>(
     header: El,
     store: &AppStore,
-    draft: &SubagentSettings,
+    draft: Rc<SubagentSettings>,
     models: &[protocol::SubagentModelOption],
     tokens: &ThemeTokens,
     action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
@@ -86,34 +81,38 @@ fn model_section<S: 'static>(
     } else {
         parent.and_then(|p| p.reasoning.as_ref())
     };
-    let choose = |model: &protocol::ModelSelection| {
-        let mut next = draft.clone();
-        let mut choice = model_choice(catalog, model.provider.clone(), model.model.clone(), previous);
-        next.reasoning_effort = choice.reasoning.take();
-        next.model = Some(choice);
-        next
+    let on_model = |model: Option<&protocol::ModelSelection>| {
+        let mut choice = model.map(|m| model_choice(catalog, m.provider.clone(), m.model.clone(), previous));
+        let effort = choice.as_mut().and_then(|m| m.reasoning.take());
+        let base = Rc::clone(&draft);
+        let edit = action.clone();
+        move |s: &mut S| {
+            let next = SubagentSettings {
+                model: choice.clone(),
+                reasoning_effort: effort.clone(),
+                ..base.as_ref().clone()
+            };
+            edit(s, SettingsAction::EditSubagents(Box::new(next)));
+        }
     };
-    let mut next = draft.clone();
-    if fixed {
-        next.model = None;
-        next.reasoning_effort = None;
+    let switch = if fixed {
+        on_model(None)
     } else if let Some(default) = models
         .iter()
         .find(|m| parent.is_some_and(|p| p.provider == m.selection.provider && p.model == m.selection.model))
         .or_else(|| models.first())
     {
-        next = choose(&default.selection);
+        on_model(Some(&default.selection))
     } else {
         return header.child(lbl("未配置", 12.5, 400.0, 16.0, tokens.ink_faint));
-    }
-    let switch = action.clone();
+    };
     let mut section = col().w_full().child(header.child(segmented(
         &[(false, FOLLOW), (true, "指定模型")],
         fixed,
         tokens,
         move |s: &mut S, value| {
             if value != fixed {
-                switch(s, SettingsAction::EditSubagents(Box::new(next.clone())));
+                switch(s);
             }
         },
     )));
@@ -163,11 +162,10 @@ fn model_section<S: 'static>(
         if active {
             line = line.child(lucide(&CHECK, 15.0, tokens.accent));
         }
-        let edit = action.clone();
-        let value = choose(sel);
+        let edit = on_model(Some(sel));
         list = list.child(line.on_press(move |s: &mut S| {
             if !active {
-                edit(s, SettingsAction::EditSubagents(Box::new(value.clone())));
+                edit(s);
             }
         }));
     }
@@ -196,10 +194,9 @@ fn model_section<S: 'static>(
             .enumerate()
             .map(|(i, &v)| (Some(i), if v == "default" { "模型默认" } else { v }))
             .collect::<Vec<_>>();
-        let draft = draft.clone();
         let values: Rc<[_]> = variants.into_iter().map(str::to_owned).collect();
         line = line.child(segmented(&labels, current, tokens, move |s: &mut S, index| {
-            let mut next = draft.clone();
+            let mut next = draft.as_ref().clone();
             next.reasoning_effort = index.and_then(|i| values.get(i).cloned());
             action(s, SettingsAction::EditSubagents(Box::new(next)));
         }));
@@ -259,11 +256,10 @@ pub(super) fn view<S: 'static>(
             );
         }
     }
-    let draft = store.ui.subagent_draft.as_ref().unwrap_or(&options.settings);
+    let draft = Rc::new(store.ui.subagent_draft.as_ref().unwrap_or(&options.settings).clone());
     let mut rows = Vec::new();
     for (field, label) in ROWS {
         let act = on_action.clone();
-        let mut next = draft.clone();
         let icon = match field {
             Field::Skills => ActivityIcon::ReadSkill,
             Field::Mcp => ActivityIcon::Mcp,
@@ -283,9 +279,10 @@ pub(super) fn view<S: 'static>(
         let mut section = col().w_full();
         match field {
             Field::Model => {
-                section = model_section(header, store, draft, &options.models, tokens, act);
+                section = model_section(header, store, Rc::clone(&draft), &options.models, tokens, act);
             }
             Field::Skills => {
+                let draft = Rc::clone(&draft);
                 section = section.child(header.child(segmented(
                     &[(None, FOLLOW), (Some(true), "开启"), (Some(false), "关闭")],
                     draft.skills,
@@ -295,7 +292,7 @@ pub(super) fn view<S: 'static>(
                             s,
                             SettingsAction::EditSubagents(Box::new(SubagentSettings {
                                 skills,
-                                ..next.clone()
+                                ..draft.as_ref().clone()
                             })),
                         );
                     },
@@ -308,6 +305,7 @@ pub(super) fn view<S: 'static>(
                     Field::Instructions => &options.instructions,
                     _ => &options.mcp,
                 };
+                let mut next = draft.as_ref().clone();
                 let current = group(field, &mut next).take();
                 let custom = current.is_some();
                 if ids.is_empty() && !custom {
@@ -334,24 +332,23 @@ pub(super) fn view<S: 'static>(
                             items.push(item(field, BuiltinToolName::Bash.as_str(), true, true, tokens));
                         }
                         for id in ids {
-                            let mut changed = draft.clone();
-                            let mut updated = selected.clone();
-                            toggle(&mut updated, id.clone());
-                            *group(field, &mut changed) = Some(updated);
-                            let edit = on_action.clone();
-                            items.push(
-                                item(
-                                    field,
-                                    option_label(store, field, id),
-                                    selected.contains(id),
-                                    false,
-                                    tokens,
-                                )
-                                .cursor(Cursor::Pointer)
-                                .on_press(move |s: &mut S| {
-                                    edit(s, SettingsAction::EditSubagents(Box::new(changed.clone())));
-                                }),
+                            let entry = item(
+                                field,
+                                option_label(store, field, id),
+                                selected.contains(id),
+                                false,
+                                tokens,
                             );
+                            let edit = on_action.clone();
+                            let base = Rc::clone(&draft);
+                            let id = id.clone();
+                            items.push(entry.cursor(Cursor::Pointer).on_press(move |s: &mut S| {
+                                let mut changed = base.as_ref().clone();
+                                if let Some(group) = group(field, &mut changed) {
+                                    toggle_set(group, &id);
+                                    edit(s, SettingsAction::EditSubagents(Box::new(changed)));
+                                }
+                            }));
                         }
                         let mut grid = col().w_full().pl(33.0).pr(8.0).pb(12.0);
                         if field == Field::Tools {

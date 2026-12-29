@@ -7,7 +7,7 @@ use crate::icons;
 use crate::state::AppStore;
 use crate::state::copy::workspace_name;
 use crate::state::sync::{ContextUsageTone, context_usage_stats, running_task_count};
-use crate::state::workspace::{resolve_session_title, workspace_key};
+use crate::state::workspace::resolve_session_title;
 use crate::theme::{
     HEADER_HEIGHT, RADIUS_PILL, TITLEBAR_HEIGHT, ThemeTokens, apply_shadows, color_mix_srgb, hex,
 };
@@ -401,12 +401,6 @@ fn resolve_header_title(store: &AppStore) -> Option<(String, Option<String>)> {
             .to_owned(),
     };
 
-    let ws_label = ws_root.and_then(|root| {
-        store
-            .workspaces()
-            .iter()
-            .find(|w| workspace_key(&w.root) == workspace_key(root))
-            .map(workspace_name)
-    });
+    let ws_label = store.selected_workspace().map(workspace_name);
     Some((title, ws_label))
 }
