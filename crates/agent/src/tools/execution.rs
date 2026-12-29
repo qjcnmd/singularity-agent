@@ -174,11 +174,16 @@ impl ToolExecution {
     }
 
     pub(crate) fn into_message_parts(self) -> (ContentBlock, Option<ToolDisplayRecord>, Vec<InputImage>) {
+        let mut display = self.display.map(|record| *record);
+        if let Some(record) = &mut display
+            && record.output.as_ref() == Some(&self.content)
+        {
+            record.output = None;
+        }
         let mut block = ContentBlock::text(self.content);
         if let Some(injected) = self.injected {
             block = block.with_injection(*injected);
         }
-        let mut display = self.display.map(|record| *record);
         match self.outcome {
             ToolOutcome::Read(source) => display.get_or_insert_default().read_source = Some(source),
             ToolOutcome::FileChange { file_created, diff_stats } => {
