@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use memchr::{memchr, memchr_iter, memrchr};
 
-use self::spill::{SpillWriter, exceeds_spill_limit, spill_note_from_result};
+use self::spill::{SpillWriter, spill_note_from_result};
 pub(super) use self::spill::{format_spill_note, spill_to_disk};
+use crate::session::CommandOutputSnapshot;
 use crate::tools::registry::{
     COMMAND_MAX_BYTES, COMMAND_MAX_LINES, COMMAND_MODEL_MAX_BYTES, COMMAND_MODEL_MAX_LINES, OutputBudget,
     WEB_MAX_BYTES, WEB_MAX_LINES,
@@ -29,49 +30,25 @@ const MIN_PARTIAL_LINE_FILL_BYTES: usize = 512;
 const INTERNAL_TAIL_MAX_BYTES: usize = COMMAND_MAX_BYTES * 2;
 
 pub(super) enum SandboxCapture {
-    Ok(String),
-    Overflowed { total_bytes: usize, max_bytes: usize },
+    Raw { content: String, max_bytes: usize },
+    Overflowed { max_bytes: usize },
 }
 
-struct SandboxRawCapture {
-    buf: String,
-    max_bytes: usize,
-    overflowed: bool,
-}
-
-impl SandboxRawCapture {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            buf: String::new(),
-            max_bytes,
-            overflowed: false,
-        }
+impl SandboxCapture {
+    fn will_overflow(&self, incoming: usize) -> bool {
+        matches!(self, Self::Raw { content, max_bytes } if content.len().saturating_add(incoming) > *max_bytes)
     }
 
     fn ingest(&mut self, text: &str) -> bool {
-        if self.overflowed {
-            return false;
+        let overflow = self.will_overflow(text.len());
+        if let Self::Raw { content, max_bytes } = self {
+            if overflow {
+                *self = Self::Overflowed { max_bytes: *max_bytes };
+            } else {
+                content.push_str(text);
+            }
         }
-        if self.buf.len().saturating_add(text.len()) > self.max_bytes {
-            self.overflowed = true;
-            self.buf.clear();
-            self.buf.shrink_to_fit();
-            return true;
-        }
-        self.buf.push_str(text);
-        false
-    }
-
-    fn will_overflow(&self, text: &str) -> bool {
-        !self.overflowed && self.buf.len().saturating_add(text.len()) > self.max_bytes
-    }
-
-    fn finish(self, total_bytes: usize) -> SandboxCapture {
-        if self.overflowed {
-            SandboxCapture::Overflowed { total_bytes, max_bytes: self.max_bytes }
-        } else {
-            SandboxCapture::Ok(self.buf)
-        }
+        overflow
     }
 }
 
@@ -79,33 +56,28 @@ pub(crate) struct CaptureState {
     directory: PathBuf,
     head: String,
     head_newlines: usize,
-    head_sealed: bool,
     head_hit_byte_cap: bool,
     tail: String,
     total_bytes: usize,
     completed_lines: usize,
     spill: Option<io::Result<SpillWriter>>,
     last_progress: Option<(Instant, usize)>,
-    sandbox: Option<SandboxRawCapture>,
+    sandbox: Option<SandboxCapture>,
 }
 
 impl CaptureState {
-    pub(super) fn persist(&mut self) {
-        match &mut self.spill {
-            None => {
-                self.spill = Some(SpillWriter::create(&self.directory, &self.tail));
-            }
-            Some(Ok(spill)) => {
-                if let Err(error) = spill.flush() {
-                    self.spill = Some(Err(error));
-                }
-            }
-            Some(Err(_)) => {}
+    pub(super) fn prepare_background(&mut self) -> (String, CommandOutputSnapshot) {
+        self.sandbox = None;
+        if self.spill.is_some() {
+            self.flush();
+        } else {
+            self.start_spill();
         }
+        (self.display_output(), self.model_snapshot())
     }
 
-    pub(super) fn discard_sandbox_raw(&mut self) {
-        self.sandbox = None;
+    fn start_spill(&mut self) {
+        self.spill = Some(SpillWriter::create(&self.directory, &self.tail));
     }
 
     #[cfg(test)]
@@ -116,13 +88,14 @@ impl CaptureState {
     pub(crate) fn new_for_budget(directory: PathBuf, budget: OutputBudget) -> Self {
         let sandbox = match budget {
             OutputBudget::Model => None,
-            OutputBudget::Sandbox { max_bytes } => Some(SandboxRawCapture::new(max_bytes)),
+            OutputBudget::Sandbox { max_bytes } => {
+                Some(SandboxCapture::Raw { content: String::new(), max_bytes })
+            }
         };
         Self {
             directory,
             head: String::new(),
             head_newlines: 0,
-            head_sealed: false,
             head_hit_byte_cap: false,
             tail: String::new(),
             total_bytes: 0,
@@ -143,16 +116,10 @@ impl CaptureState {
     }
 
     pub(super) fn will_write_disk(&self, text: &str) -> bool {
-        match &self.spill {
-            Some(Ok(spill)) => {
-                return !spill.truncated
-                    && (spill.file.buffer().len() + text.len() >= spill.file.capacity()
-                        || exceeds_spill_limit(spill.written, text.len()));
-            }
-            Some(Err(_)) => return false,
-            None => {}
+        if let Some(spill) = &self.spill {
+            return spill.as_ref().is_ok_and(|writer| writer.will_write(text.len()));
         }
-        if self.sandbox.as_ref().is_some_and(|s| s.will_overflow(text)) {
+        if self.sandbox.as_ref().is_some_and(|s| s.will_overflow(text.len())) {
             return true;
         }
         if self.total_bytes.saturating_add(text.len()) > COMMAND_MAX_BYTES {
@@ -167,7 +134,7 @@ impl CaptureState {
     }
 
     pub(super) fn has_buffered_spill(&self) -> bool {
-        matches!(&self.spill, Some(Ok(spill)) if !spill.file.buffer().is_empty())
+        matches!(&self.spill, Some(Ok(spill)) if spill.has_buffered_data())
     }
 
     pub(super) fn progress_due(&self) -> bool {
@@ -183,7 +150,7 @@ impl CaptureState {
         self.display_output()
     }
 
-    pub(super) fn display_output(&self) -> String {
+    fn display_output(&self) -> String {
         if self.total_bytes == 0 {
             return String::new();
         }
@@ -200,25 +167,19 @@ impl CaptureState {
         }
         self.total_bytes += text.len();
         self.completed_lines += count_newlines(text);
-        if !self.head_sealed {
+        if self.head_newlines < COMMAND_HEAD_LINES && !self.head_hit_byte_cap {
             let remaining = COMMAND_HEAD_BYTES.saturating_sub(self.head.len());
             let mut end = text.floor_char_boundary(remaining);
-            let mut hit_byte_cap = end < text.len();
-            let mut hit_line_cap = false;
+            self.head_hit_byte_cap = end < text.len();
             for idx in memchr_iter(b'\n', &text.as_bytes()[..end]) {
                 self.head_newlines += 1;
                 if self.head_newlines >= COMMAND_HEAD_LINES {
                     end = idx + 1;
-                    hit_line_cap = true;
-                    hit_byte_cap = false;
+                    self.head_hit_byte_cap = false;
                     break;
                 }
             }
             self.head.push_str(&text[..end]);
-            if hit_line_cap || hit_byte_cap {
-                self.head_sealed = true;
-                self.head_hit_byte_cap = hit_byte_cap;
-            }
         }
         let sandbox_overflowed = self.sandbox.as_mut().is_some_and(|s| s.ingest(text));
         if let Some(Ok(spill)) = &mut self.spill
@@ -228,7 +189,7 @@ impl CaptureState {
         }
         self.tail.push_str(text);
         if self.spill.is_none() && (self.is_truncated() || sandbox_overflowed) {
-            self.spill = Some(SpillWriter::create(&self.directory, &self.tail));
+            self.start_spill();
         }
         // Trimming only past twice the limit keeps the retained suffix at least the limit while amortizing the copy.
         if self.tail.len() > INTERNAL_TAIL_MAX_BYTES * 2 {
@@ -245,23 +206,23 @@ impl CaptureState {
         }
     }
 
-    fn spill_path(&self) -> Option<String> {
-        self.spill.as_ref()?.as_ref().ok().map(|spill| spill.path.to_string_lossy().into_owned())
-    }
-
-    fn spill_error(&self) -> Option<String> {
-        self.spill.as_ref()?.as_ref().err().map(ToString::to_string)
-    }
-
-    pub(super) fn model_snapshot(&self) -> crate::session::CommandOutputSnapshot {
-        let (text, _) = self.model_text();
-        crate::session::CommandOutputSnapshot {
+    fn snapshot(&self, text: &str, incomplete: bool) -> CommandOutputSnapshot {
+        let (full_output, file_error) = match &self.spill {
+            Some(Ok(writer)) => (Some(writer.path.to_string_lossy().into_owned()), None),
+            Some(Err(error)) => (None, Some(error.to_string())),
+            None => (None, None),
+        };
+        CommandOutputSnapshot {
             text: Arc::from(text),
             total_bytes: self.total_bytes as u64,
-            full_output: self.spill_path(),
-            file_error: self.spill_error(),
-            incomplete: false,
+            full_output,
+            file_error,
+            incomplete,
         }
+    }
+
+    pub(super) fn model_snapshot(&self) -> CommandOutputSnapshot {
+        self.snapshot(&self.model_text().0, false)
     }
 
     pub(super) fn finish_with_model(mut self, incomplete: bool) -> FinishedCapture {
@@ -269,32 +230,22 @@ impl CaptureState {
         let display_spill_note = self.spill_note();
         let (model_content, model_truncated) = self.model_text();
         if model_truncated && self.spill.is_none() {
-            self.persist();
+            self.start_spill();
         }
-        let total_bytes = self.total_bytes as u64;
-        let full_output = self.spill_path();
-        let file_error = self.spill_error();
+        let model_snapshot = self.snapshot(&model_content, incomplete);
         let model_spill_note = self.spill_note();
         let display_content = if self.is_truncated() {
             self.final_output()
         } else {
             self.tail
         };
-        let model_snapshot = crate::session::CommandOutputSnapshot {
-            text: Arc::from(model_content.as_str()),
-            total_bytes,
-            full_output,
-            file_error,
-            incomplete,
-        };
-        let sandbox_raw = self.sandbox.take().map(|s| s.finish(self.total_bytes));
         FinishedCapture {
             display_content,
             display_spill_note,
             model_content,
             model_spill_note,
             model_snapshot,
-            sandbox_raw,
+            sandbox_raw: self.sandbox,
         }
     }
 
@@ -406,7 +357,7 @@ pub(super) struct FinishedCapture {
     pub(super) display_spill_note: Option<String>,
     pub(super) model_content: String,
     pub(super) model_spill_note: Option<String>,
-    pub(super) model_snapshot: crate::session::CommandOutputSnapshot,
+    pub(super) model_snapshot: CommandOutputSnapshot,
     pub(super) sandbox_raw: Option<SandboxCapture>,
 }
 

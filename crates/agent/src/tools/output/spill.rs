@@ -35,9 +35,9 @@ pub(super) fn spill_note_from_result(result: Result<&SpillWriter, &io::Error>) -
 
 pub(super) struct SpillWriter {
     pub(super) path: PathBuf,
-    pub(super) file: io::BufWriter<std::fs::File>,
-    pub(super) written: usize,
-    pub(super) truncated: bool,
+    file: io::BufWriter<std::fs::File>,
+    written: usize,
+    truncated: bool,
 }
 
 impl SpillWriter {
@@ -49,6 +49,16 @@ impl SpillWriter {
         writer.write_bounded(initial)?;
         writer.flush()?;
         Ok(writer)
+    }
+
+    pub(super) fn will_write(&self, incoming: usize) -> bool {
+        !self.truncated
+            && (self.file.buffer().len() + incoming >= self.file.capacity()
+                || self.written.saturating_add(incoming) > MAX_SPILL_BYTES)
+    }
+
+    pub(super) fn has_buffered_data(&self) -> bool {
+        !self.file.buffer().is_empty()
     }
 
     pub(super) fn write_bounded(&mut self, text: &str) -> io::Result<()> {
@@ -83,8 +93,4 @@ pub(in crate::tools) fn spill_to_disk(content: &str, output_directory: &Path) ->
         note: spill_note_from_result(result.as_ref()),
         path: result.ok().map(|spill| spill.path.to_string_lossy().into_owned()),
     }
-}
-
-pub(super) fn exceeds_spill_limit(written: usize, incoming: usize) -> bool {
-    written.saturating_add(incoming) > MAX_SPILL_BYTES
 }

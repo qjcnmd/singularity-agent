@@ -130,12 +130,8 @@ fn run_blocking_inline<R>(operation: impl FnOnce() -> R) -> R {
 }
 
 impl Process {
-    pub(super) fn persist_output(&mut self) {
-        run_blocking_inline(|| self.capture.persist());
-    }
-
-    pub(super) fn discard_sandbox_raw(&mut self) {
-        self.capture.discard_sandbox_raw();
+    pub(super) fn prepare_background(&mut self) -> (String, CommandOutputSnapshot) {
+        run_blocking_inline(|| self.capture.prepare_background())
     }
 
     fn ingest(&mut self, chunk: &str) {
@@ -262,10 +258,6 @@ impl Process {
         }
     }
 
-    pub(super) fn display_output(&self) -> String {
-        self.capture.display_output()
-    }
-
     pub(super) fn model_output(&self) -> CommandOutputSnapshot {
         self.capture.model_snapshot()
     }
@@ -334,21 +326,16 @@ fn build_finished_execution(
             finished_output(finished.model_content, finished.model_spill_note.as_deref(), outcome, truncated),
             false,
         ),
-        Some(SandboxCapture::Ok(raw)) => (finished_sandbox_output(raw, outcome, truncated), false),
-        Some(SandboxCapture::Overflowed { total_bytes, max_bytes }) => {
-            let mut msg = format!(
+        Some(SandboxCapture::Raw { content, .. }) => {
+            (finished_sandbox_output(content, outcome, truncated), false)
+        }
+        Some(SandboxCapture::Overflowed { max_bytes }) => {
+            let msg = format!(
                 "Command output exceeded sandbox limit ({}; {} total).",
                 SizeDisplay(max_bytes as u64, ""),
-                SizeDisplay(total_bytes as u64, ""),
+                SizeDisplay(finished.model_snapshot.total_bytes, ""),
             );
-            append_outcome_status(&mut msg, outcome);
-            if truncated {
-                append_status(&mut msg, OUTPUT_TRUNCATED_BACKGROUND_NOTE);
-            }
-            if let Some(note) = finished.model_spill_note.as_deref() {
-                append_status(&mut msg, note);
-            }
-            (msg, true)
+            (finished_output(msg, finished.model_spill_note.as_deref(), outcome, truncated), true)
         }
     };
     let bash_status = match outcome {

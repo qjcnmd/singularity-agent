@@ -430,16 +430,15 @@ impl BashTasks {
         if signal.is_cancelled() {
             return process.finish(Outcome::Stopped).await.0;
         }
-        process.discard_sandbox_raw();
-        process.persist_output();
+        let (output, model_output) = process.prepare_background();
         let description = run.effective_description();
         let command = run.command;
         let task = BackgroundTask {
             task_id: Uuid::now_v7().to_string(),
             command,
             description,
-            output: process.display_output(),
-            model_output: process.model_output(),
+            output,
+            model_output,
             state: BackgroundTaskState::Running,
         };
         let manager = Arc::clone(self);
