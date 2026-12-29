@@ -2,13 +2,13 @@ use protocol::{McpConnectionState, McpTransportConfig};
 use rune::{Cursor, El, ScrollSpec, TextStyle, col, el, row, text};
 use rune_kit::Kit;
 
-use crate::state::{AppStore, LoadStatus};
+use crate::state::AppStore;
 use crate::theme::ThemeTokens;
 use crate::ui::primitives::{dialog_body_max_h, dialog_footer};
 
 use super::{
-    McpFormState, McpTransportKind, SettingsAction, SettingsUi, field_col, hline, lbl, primary_button,
-    secondary_button, settings_card, text_btn,
+    McpFormState, McpSave, McpTransportKind, SettingsAction, SettingsUi, field_col, hline, lbl,
+    primary_button, secondary_button, settings_card, settings_error_retry, text_btn,
 };
 
 use super::widgets::{area_field, chevron, dialog_shell, input_field, page_frame, tab_pill};
@@ -142,6 +142,7 @@ pub(crate) fn mcp_section_view<S: 'static>(
         }
         rows.push(item);
     }
+    let add = on_action.clone();
     rows.push(
         el().role("button")
             .w_full()
@@ -150,10 +151,16 @@ pub(crate) fn mcp_section_view<S: 'static>(
             .center_y()
             .cursor(Cursor::Pointer)
             .hover_fill(tokens.surface_hover)
-            .on_press(move |s: &mut S| on_action(s, SettingsAction::OpenNewMcp))
+            .on_press(move |s: &mut S| add(s, SettingsAction::OpenNewMcp))
             .child(lbl("添加 MCP", 13.5, 400.0, 18.0, tokens.accent_ink)),
     );
-    page_frame("MCP", None, settings_card(rows, tokens), tokens)
+    let mut content = col().w_full().gap(12.0);
+    if let Some(err) = &ui.mcp_list_error {
+        content = content.child(settings_error_retry(err, "重新读取", tokens, move |s| {
+            on_action(s, SettingsAction::RetryLoadMcp);
+        }));
+    }
+    page_frame("MCP", None, content.child(settings_card(rows, tokens)), tokens)
 }
 
 #[expect(
@@ -268,7 +275,7 @@ pub(crate) fn mcp_editor_dialog<S: 'static>(
                 .grow(1.0),
             ),
     );
-    if let LoadStatus::Error(err) = &form.save {
+    if let McpSave::Error(err) = &form.save {
         f = f.child(lbl(err, 12.5, 400.0, 17.0, tokens.danger_ink).wrap_anywhere());
     }
     let form_max_h = dialog_body_max_h(viewport_size.1);

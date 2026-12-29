@@ -8,6 +8,7 @@ mod tests;
 mod widgets;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use protocol::{
     McpServerInput, McpTransportConfig, ModelConfigurationInput, ProviderApiProtocol,
@@ -15,13 +16,13 @@ use protocol::{
 };
 use rune::{Color, Cursor, El, TextEdit, col, el};
 
+use crate::state::AppStore;
 use crate::state::copy::format_token_count;
 use crate::state::models::{
     capacity_configuration_error, format_capacity_input, parse_capacity, sort_reasoning_variants,
 };
 use crate::state::prefs::{AccentId, MESSAGE_FONT_SIZE_DEFAULT, ModelPickerStyle, ThemeMode};
 use crate::state::workspace::workspace_key;
-use crate::state::{AppStore, LoadStatus};
 use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens, color_mix_srgb};
 
 use super::motion::{DUR_FADE, DUR_SMOOTH, DUR_SPRING, EnterAnim, clamp_dt, fast_anim, next_expiry_delay};
@@ -67,7 +68,7 @@ impl SettingsSection {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum McpTransportKind {
     #[default]
     Stdio,
@@ -224,9 +225,16 @@ impl ModelFormState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum McpSave {
+    Idle,
+    Saving(u64),
+    Error(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct McpFormState {
-    pub save: LoadStatus,
+    pub(crate) save: McpSave,
     pub is_new: bool,
     pub server_id: TextEdit,
     pub transport_kind: McpTransportKind,
@@ -243,7 +251,7 @@ pub struct McpFormState {
 impl McpFormState {
     pub fn new_blank() -> Self {
         Self {
-            save: LoadStatus::Idle,
+            save: McpSave::Idle,
             is_new: true,
             server_id: TextEdit::new(""),
             transport_kind: McpTransportKind::Stdio,
@@ -283,6 +291,32 @@ impl McpFormState {
             }
         }
         f
+    }
+
+    pub(crate) fn input_hash(&self) -> u64 {
+        let mut hash = DefaultHasher::new();
+        (
+            self.transport_kind,
+            &self.server_id.text,
+            &self.command.text,
+            &self.args_json.text,
+            &self.cwd.text,
+            &self.env_json.text,
+            &self.url.text,
+            &self.headers_json.text,
+            &self.startup_timeout.text,
+            &self.tool_timeout.text,
+        )
+            .hash(&mut hash);
+        hash.finish()
+    }
+
+    pub(crate) fn take_submission(&mut self, server_id: &str) -> Option<u64> {
+        let McpSave::Saving(hash) = self.save else {
+            return None;
+        };
+        self.save = McpSave::Idle;
+        (self.server_id.text.trim() == server_id).then_some(hash)
     }
 
     pub(crate) fn server(&self, store: &AppStore) -> Result<McpServerInput, String> {
@@ -375,6 +409,7 @@ pub enum SettingsAction {
     ConfirmRemoveMcp,
     CancelRemoveMcp,
     ReconnectMcp(String),
+    RetryLoadMcp,
     RefreshSkills,
     SelectSkill(SkillMetadata),
     BackToSkills,
@@ -411,6 +446,7 @@ pub struct SettingsUi {
     pub protocol_picker_open: bool,
     pub protocol_trigger_rect: Option<[f32; 4]>,
     pub mcp_expanded_id: Option<String>,
+    pub(crate) mcp_list_error: Option<String>,
     pub mcp_editor: Option<McpFormState>,
     pub mcp_confirm_remove: Option<McpServerInput>,
     pub mcp_poll_next_at: Option<f64>,
@@ -442,6 +478,7 @@ impl Default for SettingsUi {
             protocol_picker_open: false,
             protocol_trigger_rect: None,
             mcp_expanded_id: None,
+            mcp_list_error: None,
             mcp_editor: None,
             mcp_confirm_remove: None,
             mcp_poll_next_at: None,
@@ -543,6 +580,12 @@ impl SettingsUi {
             }
             saved_content.clone_into(&mut draft.saved);
         }
+    }
+
+    pub(crate) fn open_mcp_editor(&mut self, form: McpFormState) {
+        self.mcp_list_error = None;
+        self.sub_dialog_enter.restart();
+        self.mcp_editor = Some(form);
     }
 
     pub fn toggle_mcp_expanded(&mut self, server_id: &str) {

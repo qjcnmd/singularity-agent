@@ -21,7 +21,7 @@ use crate::ui::dispatch::{
 };
 use crate::ui::header::HeaderAction;
 use crate::ui::right_rail::RightRailAction;
-use crate::ui::settings::{McpFormState, SettingsAction};
+use crate::ui::settings::{McpFormState, McpSave, SettingsAction};
 use crate::ui::sidebar::SidebarAction;
 
 struct TempQaDir(PathBuf);
@@ -650,7 +650,7 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
         Instant::now(),
     );
     sync_after_state_change(&mut app);
-    assert_eq!(app.settings.mcp_editor.as_ref().unwrap().save, LoadStatus::Idle);
+    assert_eq!(app.settings.mcp_editor.as_ref().unwrap().save, McpSave::Idle);
     assert!(app.store.ui.toasts.iter().any(|toast| toast.message == "previous save failed"));
 
     app.store.backend.instructions.insert(
