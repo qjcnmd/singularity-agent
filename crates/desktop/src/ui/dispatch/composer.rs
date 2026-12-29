@@ -150,7 +150,8 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
         }
         ComposerAction::MoveSuggestion { delta, count } => {
             if count > 0 {
-                let next = (app.composer.suggestion_index as isize + delta).rem_euclid(count as isize);
+                let current = app.composer.suggestion_index.min(count - 1);
+                let next = (current as isize + delta).rem_euclid(count as isize);
                 app.composer.suggestion_index = next as usize;
             }
         }
