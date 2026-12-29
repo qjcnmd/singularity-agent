@@ -387,8 +387,11 @@ impl AppStore {
                     return false;
                 }
                 self.finish_pending(&PendingAction::SaveInstructions(key.clone()));
-                if result.is_ok() {
-                    self.pending.settings_completions.push(SettingsCompletion::InstructionsSaved);
+                if let Ok(doc) = &result {
+                    self.pending.settings_completions.push(SettingsCompletion::InstructionsSaved {
+                        target: key.clone(),
+                        content: doc.content.clone(),
+                    });
                 }
                 self.apply_instructions(key, result);
                 true

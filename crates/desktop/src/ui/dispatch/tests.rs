@@ -689,6 +689,10 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
         app.store.backend.instructions.get(&None).map(|d| d.content.as_str()),
         Some("global-updated")
     );
+    sync_after_state_change(&mut app);
+    let draft = &app.settings.instructions_drafts[&None];
+    assert_eq!(draft.saved, "global-updated");
+    assert_eq!(draft.editor.text, "old");
 
     assert!(!app.store.is_pending(&global));
     assert!(app.store.is_pending(&project));
@@ -755,7 +759,10 @@ fn settings_close_waits_for_every_save_item() {
         app.store
             .pending
             .settings_completions
-            .push(crate::state::SettingsCompletion::InstructionsSaved);
+            .push(crate::state::SettingsCompletion::InstructionsSaved {
+                target: None,
+                content: String::new(),
+            });
     });
     assert_blocked("remove mcp", |app| {
         assert!(app.store.begin_pending(PendingAction::RemoveMcp("mcp-a".into())));

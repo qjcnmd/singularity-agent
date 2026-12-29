@@ -343,19 +343,6 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
         app.store.select_skill(None);
     }
 
-    if app.store.ui.settings_modal_open {
-        app.settings.sync_from_store(&app.store);
-        app.settings.sync_instruction_draft(&app.store);
-        if let Some(ws) = app.store.settings_workspace() {
-            if app.store.backend.skills.get(ws, Instant::now()).is_some() {
-                app.settings.skill_loading = false;
-                app.settings.skill_error = None;
-            } else if let Some(err) = app.store.pending.skills_errors.get(&workspace_key(ws)) {
-                app.settings.skill_loading = false;
-                app.settings.skill_error = Some(err.clone());
-            }
-        }
-    }
     if let Some(result) = app.store.pending.take_discovery_result()
         && app.store.ui.settings_modal_open
         && let Some(form) = app.settings.provider_editor.as_mut()
@@ -411,7 +398,25 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
                     (None, None) => {}
                 }
             }
-            SettingsCompletion::InstructionsSaved => needs_context_refresh = true,
+            SettingsCompletion::InstructionsSaved { target, content } => {
+                // An undo during save can make the editor match the old baseline again.
+                let draft = app.settings.instructions_drafts.get_mut(&target).expect("saved draft");
+                draft.saved = content;
+                needs_context_refresh = true;
+            }
+        }
+    }
+    if app.store.ui.settings_modal_open {
+        app.settings.sync_from_store(&app.store);
+        app.settings.sync_instruction_draft(&app.store);
+        if let Some(ws) = app.store.settings_workspace() {
+            if app.store.backend.skills.get(ws, Instant::now()).is_some() {
+                app.settings.skill_loading = false;
+                app.settings.skill_error = None;
+            } else if let Some(err) = app.store.pending.skills_errors.get(&workspace_key(ws)) {
+                app.settings.skill_loading = false;
+                app.settings.skill_error = Some(err.clone());
+            }
         }
     }
     needs_context_refresh

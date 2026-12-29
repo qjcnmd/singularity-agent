@@ -387,7 +387,7 @@ pub enum SettingsAction {
 #[derive(Debug, Clone)]
 pub struct InstructionDraft {
     pub editor: TextEdit,
-    saved: String,
+    pub(crate) saved: String,
 }
 
 #[derive(Debug, Clone)]
