@@ -278,16 +278,19 @@ impl McpFormState {
             McpTransportConfig::Stdio { command, args, cwd, env } => {
                 f.transport_kind = McpTransportKind::Stdio;
                 f.command = TextEdit::new(command);
-                f.args_json =
-                    TextEdit::new(serde_json::to_string_pretty(args).unwrap_or_else(|_| "[]".into()));
+                f.args_json = TextEdit::new(
+                    serde_json::to_string_pretty(args).expect("string lists serialize to JSON"),
+                );
                 f.cwd = TextEdit::new(cwd.as_deref().unwrap_or(""));
-                f.env_json = TextEdit::new(serde_json::to_string_pretty(env).unwrap_or_else(|_| "{}".into()));
+                f.env_json =
+                    TextEdit::new(serde_json::to_string_pretty(env).expect("string maps serialize to JSON"));
             }
             McpTransportConfig::Http { url, headers } => {
                 f.transport_kind = McpTransportKind::Http;
                 f.url = TextEdit::new(url);
-                f.headers_json =
-                    TextEdit::new(serde_json::to_string_pretty(headers).unwrap_or_else(|_| "{}".into()));
+                f.headers_json = TextEdit::new(
+                    serde_json::to_string_pretty(headers).expect("string maps serialize to JSON"),
+                );
             }
         }
         f
