@@ -114,34 +114,44 @@ async fn write_and_tool_validation_contracts() {
             Vec::new(),
         )
         .expect("session");
-    session
-        .append_message_with_id(
-            "assistant_read",
-            model::Message::Assistant {
-                content: vec![model::ContentBlock::ToolCall(model::ModelToolCall {
-                    tool_call_id: "read_1".into(),
-                    tool_name: "read".into(),
-                    arguments: json!({ "path": "note.txt" }),
-                    metadata: None,
-                })],
-                provider_metadata: None,
-            },
-            None,
-            None,
-        )
-        .expect("append call");
-    session
-        .append_message_with_id(
-            "result_read",
-            model::Message::ToolResult {
-                content: vec![model::ContentBlock::text("after reread\n")],
-                tool_call_id: "read_1".into(),
-                is_error: false,
-            },
-            None,
-            None,
-        )
-        .expect("append result");
+    // A provider can reuse a call ID in a later response.
+    let timestamp = |second: u8| format!("2026-01-01T00:00:{second:02}.000Z");
+    for (name, arguments, output, at) in [
+        ("read", json!({ "path": "note.txt" }), "after reread\n", 0),
+        ("glob", json!({ "pattern": "*.txt" }), "note.txt", 20),
+    ] {
+        let call = model::ModelToolCall {
+            tool_call_id: "call_1".into(),
+            tool_name: name.into(),
+            arguments,
+            metadata: None,
+        };
+        let result = model::Message::ToolResult {
+            content: vec![model::ContentBlock::text(output)],
+            tool_call_id: call.tool_call_id.clone(),
+            is_error: false,
+        };
+        let entry = |role: &str, message| crate::session::SessionEntry::Message {
+            id: format!("{name}_{role}"),
+            timestamp: timestamp(at),
+            message,
+            observation: None,
+            display: None,
+        };
+        let assistant = model::Message::assistant(String::new(), String::new(), vec![call], None);
+        session
+            .append_entries(vec![entry("call", assistant), entry("result", result)])
+            .expect("append tool batch");
+    }
+    let set_mtime = |at| {
+        std::fs::File::options()
+            .write(true)
+            .open(&note)
+            .expect("open note for mtime")
+            .set_modified(app_core::iso_to_system_time(&timestamp(at)).expect("timestamp"))
+            .expect("set mtime");
+    };
+    set_mtime(0);
     let sid = session.data().session_id().to_owned();
     drop(session);
     let reopened = store.open_session(&sid).expect("reopen session");
@@ -149,12 +159,7 @@ async fn write_and_tool_validation_contracts() {
     assert!(!run_write("unchanged after restart\n").await.is_error());
 
     std::fs::write(&note, "external_mod\n").expect("external write");
-    std::fs::File::options()
-        .write(true)
-        .open(&note)
-        .expect("open note for mtime")
-        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
-        .expect("advance mtime");
+    set_mtime(10);
     reads.rehydrate_from_session(reopened.data());
     let rehydrated_conflict = run_write("stale after restart\n").await;
     assert!(rehydrated_conflict.is_error() && rehydrated_conflict.content().contains("changed on disk"));

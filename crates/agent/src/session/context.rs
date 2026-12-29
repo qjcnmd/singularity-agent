@@ -129,13 +129,13 @@ pub(super) fn iter_paired_entries<'a>(
 
 const INLINE_CALL_LIMIT: usize = 8;
 
-enum CallLookup<'a> {
+pub(crate) enum CallLookup<'a> {
     Inline(&'a [ContentBlock]),
     Map(HashMap<&'a str, &'a ModelToolCall>),
 }
 
 impl<'a> CallLookup<'a> {
-    fn from_message(message: &'a Message) -> Option<Self> {
+    pub(crate) fn from_message(message: &'a Message) -> Option<Self> {
         match message.tool_calls().take(INLINE_CALL_LIMIT + 1).count() {
             0 => None,
             1..=INLINE_CALL_LIMIT => Some(Self::Inline(message.content())),
@@ -143,7 +143,7 @@ impl<'a> CallLookup<'a> {
         }
     }
 
-    fn find(&self, tool_call_id: &str) -> Option<&'a ModelToolCall> {
+    pub(crate) fn find(&self, tool_call_id: &str) -> Option<&'a ModelToolCall> {
         match self {
             Self::Inline(blocks) => blocks.iter().rev().find_map(|block| match block {
                 ContentBlock::ToolCall(call) if call.tool_call_id == tool_call_id => Some(call),

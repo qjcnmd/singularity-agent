@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::Read;
@@ -17,6 +17,7 @@ use super::registry::{
     ABORTED_MESSAGE, COMMAND_MAX_BYTES, COMMAND_MAX_LINES, ToolExecution, error_result,
     normalized_joined_path_key,
 };
+use crate::session::context::CallLookup;
 use crate::session::{SessionData, SessionEntry};
 
 const MAX_EDIT_FILE_BYTES: u64 = 20 * 1024 * 1024;
@@ -73,28 +74,26 @@ impl FileReadTracker {
         let cwd = data.cwd();
         let entries = data.entries();
         const MTIME_GRACE: Duration = Duration::from_secs(2);
-        let mut call_map: HashMap<&str, &serde_json::Value> = HashMap::new();
+        let mut calls = None;
         let mut latest_seen: BTreeMap<PathBuf, SystemTime> = BTreeMap::new();
         for entry in entries {
             let SessionEntry::Message { message, timestamp, .. } = entry else {
                 continue;
             };
             match message {
-                Message::Assistant { .. } => {
-                    for call in message.tool_calls() {
-                        if matches!(
-                            BuiltinToolName::from_name(&call.tool_name),
-                            Some(BuiltinToolName::Read | BuiltinToolName::Write | BuiltinToolName::Edit)
-                        ) {
-                            call_map.insert(call.tool_call_id.as_str(), &call.arguments);
-                        }
-                    }
-                }
+                Message::Assistant { .. } => calls = CallLookup::from_message(message),
                 Message::ToolResult { tool_call_id, is_error: false, .. } => {
-                    let Some(&args) = call_map.get(tool_call_id.as_str()) else {
+                    let Some(call) = calls.as_ref().and_then(|batch| batch.find(tool_call_id)) else {
                         continue;
                     };
-                    let Some(raw_path) = args
+                    if !matches!(
+                        BuiltinToolName::from_name(&call.tool_name),
+                        Some(BuiltinToolName::Read | BuiltinToolName::Write | BuiltinToolName::Edit)
+                    ) {
+                        continue;
+                    }
+                    let Some(raw_path) = call
+                        .arguments
                         .get("path")
                         .and_then(serde_json::Value::as_str)
                         .map(str::trim)
