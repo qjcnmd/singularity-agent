@@ -102,6 +102,10 @@ impl Default for ComposerUi {
 }
 
 impl ComposerUi {
+    pub(crate) fn highlighted_suggestion(&self, count: usize) -> usize {
+        self.suggestion_index.min(count.saturating_sub(1))
+    }
+
     pub fn is_capsule_visible(&self) -> bool {
         self.capsule_visible_kind.is_some() && self.capsule_anim.is_visible()
     }
@@ -268,7 +272,7 @@ pub fn composer_view<S: 'static>(
     let cand_max_h = (approx_anchor_top - 52.0).clamp(60.0, CANDIDATE_MAX_HEIGHT);
     let popup = if ui.suggestions_open && !pending_q {
         active_composer_trigger(ui).and_then(|trigger| {
-            build_candidate_popup(store, &trigger, ui.suggestion_index, cand_max_h, tokens, on_action.clone())
+            build_candidate_popup(store, &trigger, ui, cand_max_h, tokens, on_action.clone())
         })
     } else {
         None

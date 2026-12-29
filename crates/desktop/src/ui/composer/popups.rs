@@ -56,10 +56,9 @@ fn select_candidate(trigger: &InputTrigger, value: &str) -> ComposerAction {
 
 pub(crate) fn active_candidate(store: &AppStore, ui: &ComposerUi) -> Option<ComposerAction> {
     let trigger = super::active_composer_trigger(ui)?;
-    let index = ui.suggestion_index;
     let value = match candidates(store, &trigger)? {
-        Candidates::Skills(skills) => skills.get(index).or_else(|| skills.last())?.name.as_str(),
-        Candidates::Files(files) => *files.get(index).or_else(|| files.last())?,
+        Candidates::Skills(skills) => skills.get(ui.highlighted_suggestion(skills.len()))?.name.as_str(),
+        Candidates::Files(files) => *files.get(ui.highlighted_suggestion(files.len()))?,
         Candidates::Failed(_) => return None,
     };
     Some(select_candidate(&trigger, value))
@@ -68,7 +67,7 @@ pub(crate) fn active_candidate(store: &AppStore, ui: &ComposerUi) -> Option<Comp
 pub(super) fn build_candidate_popup<S: 'static>(
     store: &AppStore,
     trigger: &InputTrigger,
-    selected_idx: usize,
+    ui: &ComposerUi,
     max_height: f32,
     tokens: &ThemeTokens,
     on_action: impl Fn(&mut S, ComposerAction) + Clone + 'static,
@@ -98,7 +97,7 @@ pub(super) fn build_candidate_popup<S: 'static>(
             return Some((apply_shadows(shell, &tokens.shadows.floating), 42.0, 0));
         }
         Candidates::Skills(matches) => {
-            let active = selected_idx.min(matches.len().saturating_sub(1));
+            let active = ui.highlighted_suggestion(matches.len());
             for (idx, skill) in matches.iter().enumerate() {
                 let sel = idx == active;
                 let action = select_candidate(trigger, &skill.name);
@@ -132,7 +131,7 @@ pub(super) fn build_candidate_popup<S: 'static>(
             "没有匹配的 Skills"
         }
         Candidates::Files(matches) => {
-            let active = selected_idx.min(matches.len().saturating_sub(1));
+            let active = ui.highlighted_suggestion(matches.len());
             for (idx, path) in matches.iter().enumerate() {
                 let (sel, (name, dir)) = (idx == active, split_path_name_dir(path));
                 let action = select_candidate(trigger, path);

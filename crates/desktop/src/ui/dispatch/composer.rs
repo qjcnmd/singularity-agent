@@ -149,11 +149,9 @@ pub fn handle_composer(app: &mut DesktopApp, action: ComposerAction) {
             app.composer.suggestions_open = false;
         }
         ComposerAction::MoveSuggestion { delta, count } => {
-            if count > 0 {
-                let current = app.composer.suggestion_index.min(count - 1);
-                let next = (current as isize + delta).rem_euclid(count as isize);
-                app.composer.suggestion_index = next as usize;
-            }
+            let current = app.composer.highlighted_suggestion(count);
+            let next = (current as isize + delta).rem_euclid(count as isize);
+            app.composer.suggestion_index = next as usize;
         }
         ComposerAction::AcceptActiveSuggestion => {
             if let Some(action) = active_candidate(&app.store, &app.composer) {
