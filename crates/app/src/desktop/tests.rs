@@ -76,18 +76,16 @@ fn stream_hub_reserves_lifecycle_headroom_for_critical_frames() {
     hub.set_focused_session(Some("s1".into()), Some(1));
 
     for i in 0..3072u64 {
-        let rev = hub.emit(StreamEvent::TurnEvent {
-            session_id: "s1".into(),
-            payload: Box::new(TurnEventEnvelope {
-                turn_id: Some("t1".into()),
-                event: TurnEvent::TextDelta {
-                    item_id: "m1:text:0".into(),
-                    thinking: false,
-                    delta: format!("chunk-{i}"),
-                },
-                phase: SessionPhase::Running,
-            }),
-        });
+        let rev = hub.emit_turn_event(
+            "s1",
+            Some("t1"),
+            SessionPhase::Running,
+            TurnEvent::TextDelta {
+                item_id: "m1:text:0".into(),
+                thinking: false,
+                delta: format!("chunk-{i}"),
+            },
+        );
         assert_eq!(rev, i + 1);
     }
     assert_eq!(tx.capacity(), LIFECYCLE_RESERVE);
@@ -277,18 +275,16 @@ fn stream_hub_focus_seq_ordering_and_reset_focus() {
     let (tx, mut rx) = mpsc::channel::<StreamEnvelope>(LIFECYCLE_RESERVE + 8);
     let hub = StreamHub::new(tx, None);
     let emit_delta = |sid: &str| {
-        hub.emit(StreamEvent::TurnEvent {
-            session_id: sid.into(),
-            payload: Box::new(TurnEventEnvelope {
-                turn_id: Some("t1".into()),
-                phase: SessionPhase::Running,
-                event: TurnEvent::TextDelta {
-                    item_id: "m1:text:0".into(),
-                    thinking: false,
-                    delta: "x".into(),
-                },
-            }),
-        })
+        hub.emit_turn_event(
+            sid,
+            Some("t1"),
+            SessionPhase::Running,
+            TurnEvent::TextDelta {
+                item_id: "m1:text:0".into(),
+                thinking: false,
+                delta: "x".into(),
+            },
+        )
     };
 
     assert_eq!(emit_delta("s1"), 0);
@@ -308,11 +304,19 @@ fn stream_hub_focus_seq_ordering_and_reset_focus() {
     hub.set_focused_session(Some("s1".into()), Some(1));
     assert_eq!(emit_delta("s1"), 4);
 
-    let mut count = 0;
-    while rx.try_recv().is_ok() {
-        count += 1;
+    for (i, expected) in ["s1", "s1", "s2", "s1"].into_iter().enumerate() {
+        let frame = rx.try_recv().expect("focused delta");
+        assert_eq!(frame.revision, i as u64 + 1);
+        assert!(matches!(
+            frame.event,
+            StreamEvent::TurnEvent { session_id, payload }
+                if session_id == expected
+                    && payload.turn_id.as_deref() == Some("t1")
+                    && payload.phase == SessionPhase::Running
+                    && matches!(payload.event, TurnEvent::TextDelta { .. })
+        ));
     }
-    assert_eq!(count, 4);
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]
