@@ -640,6 +640,18 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
     );
     sync_after_state_change(&mut app);
     assert!(app.settings.mcp_editor.is_some(), "MCP A completion must not close MCP B editor");
+    app.store.apply_bridge_event(
+        BridgeEvent::McpSaved {
+            workspace_root: None,
+            server_id: "mcp-b".into(),
+            result: Err(RpcError::new("previous save failed")),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert_eq!(app.settings.mcp_editor.as_ref().unwrap().save, LoadStatus::Idle);
+    assert!(app.store.ui.toasts.iter().any(|toast| toast.message == "previous save failed"));
 
     app.store.backend.instructions.insert(
         None,

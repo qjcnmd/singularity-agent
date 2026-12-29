@@ -217,7 +217,6 @@ pub fn settings_modal_view<S: 'static>(
         overlay = overlay.child(mcp_editor_dialog(
             mcp_form,
             store.pending.mcp_pending(),
-            ui.mcp_error.as_deref(),
             sub_p,
             viewport_size,
             tokens,
@@ -254,7 +253,7 @@ pub fn settings_modal_view<S: 'static>(
             &format!("删除“{}”的配置？", rm.server_id),
             "删除",
             store.pending.mcp_pending(),
-            ui.mcp_error.as_deref(),
+            None,
             sub_p,
             viewport_size,
             tokens,

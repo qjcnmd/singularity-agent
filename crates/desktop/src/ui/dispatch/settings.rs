@@ -3,7 +3,7 @@ use std::time::Instant;
 use rune::TextEdit;
 
 use crate::state::workspace::workspace_key;
-use crate::state::{PendingAction, SettingsCompletion};
+use crate::state::{LoadStatus, PendingAction, SettingsCompletion};
 use crate::ui::settings::{DiscoveredModels, McpFormState, ModelFormState, ProviderFormState, optional_text};
 
 use super::{DesktopApp, SettingsAction, SettingsSection, ensure_data_loaded, rect_close};
@@ -273,26 +273,22 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             }
         }
         SettingsAction::SaveMcp => {
-            if let (Some(form), Some(bridge)) = (app.settings.mcp_editor.as_ref(), app.bridge.as_ref()) {
+            if let (Some(form), Some(bridge)) = (app.settings.mcp_editor.as_mut(), app.bridge.as_ref()) {
                 let server = match form.server(&app.store) {
                     Ok(server) => server,
                     Err(error) => {
-                        app.settings.mcp_error = Some(error);
+                        form.save = LoadStatus::Error(error);
                         return;
                     }
                 };
-                app.settings.mcp_error = None;
                 if app.store.begin_pending(PendingAction::SaveMcp(server.server_id.clone())) {
+                    form.save = LoadStatus::Loading;
                     bridge.mcp_save(app.store.active_workspace().map(str::to_owned), server);
                 }
             }
         }
-        SettingsAction::CloseMcpEditor => {
-            app.settings.mcp_error = None;
-            app.settings.mcp_editor = None;
-        }
+        SettingsAction::CloseMcpEditor => app.settings.mcp_editor = None,
         SettingsAction::RequestRemoveMcp(s) => {
-            app.settings.mcp_error = None;
             app.settings.sub_dialog_enter.restart();
             app.settings.mcp_confirm_remove = Some(s);
         }
@@ -309,7 +305,6 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 bridge.mcp_reconnect(app.store.active_workspace().map(str::to_owned), id);
             }
         }
-        SettingsAction::RetryLoadMcp => fetch_settings_section(app, SettingsSection::Mcp),
         SettingsAction::RefreshSkills => fetch_skills(app, true),
         SettingsAction::SelectSkill(skill) => {
             app.settings.skill_detail_enter.restart();
@@ -403,16 +398,17 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
                 needs_context_refresh = true;
             }
             SettingsCompletion::McpSaved { server_id, error } => {
-                let matches_editor =
-                    app.settings.mcp_editor.as_ref().is_some_and(|e| e.server_id.text.trim() == server_id);
-                if let Some(err) = error {
-                    app.settings.mcp_error = Some(err);
-                } else {
-                    if matches_editor {
-                        app.settings.mcp_editor = None;
-                        app.settings.mcp_error = None;
-                    }
-                    needs_context_refresh = true;
+                needs_context_refresh |= error.is_none();
+                let editor = app.settings.mcp_editor.as_mut().filter(|form| form.save.is_loading());
+                let owner = editor.and_then(|form| {
+                    form.save = LoadStatus::Idle;
+                    (form.server_id.text.trim() == server_id).then_some(form)
+                });
+                match (owner, error) {
+                    (Some(form), Some(err)) => form.save = LoadStatus::Error(err),
+                    (None, Some(err)) => app.store.push_toast(err),
+                    (Some(_), None) => app.settings.mcp_editor = None,
+                    (None, None) => {}
                 }
             }
             SettingsCompletion::InstructionsSaved => needs_context_refresh = true,

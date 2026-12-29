@@ -15,13 +15,13 @@ use protocol::{
 };
 use rune::{Color, Cursor, El, TextEdit, col, el};
 
-use crate::state::AppStore;
 use crate::state::copy::format_token_count;
 use crate::state::models::{
     capacity_configuration_error, format_capacity_input, parse_capacity, sort_reasoning_variants,
 };
 use crate::state::prefs::{AccentId, MESSAGE_FONT_SIZE_DEFAULT, ModelPickerStyle, ThemeMode};
 use crate::state::workspace::workspace_key;
+use crate::state::{AppStore, LoadStatus};
 use crate::theme::{RADIUS_MD, RADIUS_SM, ThemeTokens, color_mix_srgb};
 
 use super::motion::{DUR_FADE, DUR_SMOOTH, DUR_SPRING, EnterAnim, clamp_dt, fast_anim, next_expiry_delay};
@@ -226,6 +226,7 @@ impl ModelFormState {
 
 #[derive(Debug, Clone)]
 pub struct McpFormState {
+    pub save: LoadStatus,
     pub is_new: bool,
     pub server_id: TextEdit,
     pub transport_kind: McpTransportKind,
@@ -242,6 +243,7 @@ pub struct McpFormState {
 impl McpFormState {
     pub fn new_blank() -> Self {
         Self {
+            save: LoadStatus::Idle,
             is_new: true,
             server_id: TextEdit::new(""),
             transport_kind: McpTransportKind::Stdio,
@@ -373,7 +375,6 @@ pub enum SettingsAction {
     ConfirmRemoveMcp,
     CancelRemoveMcp,
     ReconnectMcp(String),
-    RetryLoadMcp,
     RefreshSkills,
     SelectSkill(SkillMetadata),
     BackToSkills,
@@ -412,7 +413,6 @@ pub struct SettingsUi {
     pub mcp_expanded_id: Option<String>,
     pub mcp_editor: Option<McpFormState>,
     pub mcp_confirm_remove: Option<McpServerInput>,
-    pub mcp_error: Option<String>,
     pub mcp_poll_next_at: Option<f64>,
     pub skill_search: TextEdit,
     pub skill_show_source: bool,
@@ -444,7 +444,6 @@ impl Default for SettingsUi {
             mcp_expanded_id: None,
             mcp_editor: None,
             mcp_confirm_remove: None,
-            mcp_error: None,
             mcp_poll_next_at: None,
             skill_search: TextEdit::new(""),
             skill_show_source: false,
