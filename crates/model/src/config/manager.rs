@@ -97,7 +97,7 @@ impl ModelConfigManager {
         let normalized_url = crate::provider::canonical_base_url(base_url);
         let target_url = validate_base_url(normalized_url)?;
         let api_key = match api_key {
-            Some(key) => resolve_api_key(Some(key), None, &target_url, PROVIDER_ORIGIN_CHANGE_ERROR)?,
+            Some(key) => ApiKey::parse(key)?,
             None => {
                 let manager = Arc::clone(self);
                 let provider_id = provider_id.to_owned();
