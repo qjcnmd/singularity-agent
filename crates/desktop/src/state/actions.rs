@@ -1,4 +1,3 @@
-use std::collections::btree_map::Entry;
 use std::time::Instant;
 
 use protocol::{
@@ -16,7 +15,7 @@ use crate::state::prefs::{
     AccentId, ModelPickerStyle, ThemeMode, ViewportAnchor, clamp_file_panel_width, clamp_sidebar_width,
     normalize_message_font_size,
 };
-use crate::state::workspace::{DiffRequest, FileTab, workspace_doc_key, workspace_key};
+use crate::state::workspace::{DiffRequest, FileTab, SkillDetail, workspace_doc_key, workspace_key};
 use crate::state::{AppStore, LoadStatus, PendingAction, ToastMessage};
 
 impl AppStore {
@@ -397,16 +396,35 @@ impl AppStore {
             FileTab::File { cwd, path, .. } => {
                 let key = workspace_doc_key(cwd, path);
                 if !self.backend.open_documents.contains_key(&key)
-                    && let Entry::Vacant(read) = self.pending.file_reads.entry(key)
+                    && !self.pending.file_reads.contains_key(&key)
                 {
-                    read.insert(LoadStatus::Loading);
-                    bridge.read_text_file(cwd.clone(), path.clone());
+                    self.read_document(bridge, cwd.clone(), path.clone());
                 }
             }
         }
     }
 
-    pub(crate) fn close_file_tab(&mut self, id: &str, selected_skill_path: Option<&str>) {
+    pub(crate) fn read_document(&mut self, bridge: &Bridge, cwd: String, path: String) {
+        let seq = bridge.next_request_id();
+        self.pending.file_reads.insert(workspace_doc_key(&cwd, &path), ReadStatus::Loading(seq));
+        bridge.read_text_file(cwd, path, seq);
+    }
+
+    pub(crate) fn select_skill(&mut self, skill: Option<protocol::SkillMetadata>) {
+        if let Some(skill) = self.ui.selected_skill.take() {
+            let key = (skill.workspace, skill.path);
+            if !self.backend.file_tabs.has_document(&key) {
+                // Keep the last successful preview in case the next read fails.
+                self.pending.file_reads.remove(&key);
+            }
+        }
+        if let Some((skill, root)) = skill.zip(self.settings_workspace()) {
+            let (workspace, path) = workspace_doc_key(root, &skill.path);
+            self.ui.selected_skill = Some(SkillDetail { workspace, path, name: skill.name });
+        }
+    }
+
+    pub(crate) fn close_file_tab(&mut self, id: &str) {
         let tabs = &mut self.backend.file_tabs;
         let document = tabs.tab(id).and_then(FileTab::document_key);
         tabs.close(id);
@@ -414,11 +432,8 @@ impl AppStore {
             self.backend.file_panel_hidden = true;
         }
         let Some(key) = document else { return };
-        if tabs.tabs.iter().filter_map(FileTab::document_key).any(|other| other == key) {
-            return;
-        }
-        let skill = selected_skill_path.zip(self.settings_workspace());
-        if skill.is_none_or(|(path, root)| workspace_doc_key(root, path) != key) {
+        let skill = self.ui.selected_skill.as_ref();
+        if !tabs.has_document(&key) && skill.is_none_or(|s| s.workspace != key.0 || s.path != key.1) {
             self.backend.open_documents.remove(&key);
             self.pending.file_reads.remove(&key);
         }

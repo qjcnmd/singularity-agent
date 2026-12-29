@@ -17,6 +17,7 @@ use crate::state::drafts::{
     Draft, DraftStore, InputTriggerKind, SkillTextSegment, decode_data_url, encode_data_url,
     filter_file_candidates, filter_skill_candidates, input_trigger, tokenize_skill_message,
 };
+use crate::state::pending::ReadStatus;
 use crate::state::prefs::ViewportAnchor;
 use crate::state::sync::{LiveSessionState, accept_session_read};
 use crate::state::todo_view::{TodoProgress, todo_progress, todo_summary};
@@ -743,15 +744,18 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
     seed_test_store(&mut store);
     let ws_key = workspace_key(TEST_WORKSPACE_ROOT);
     store.backend.prefs.sidebar_view.collapsed.push(ws_key.clone());
-    store.apply_bridge_event(
-        BridgeEvent::TextFileRead {
-            cwd: TEST_WORKSPACE_ROOT.into(),
-            path: "src\\main.rs".into(),
-            result: Err(RpcError::new("unavailable")),
-        },
-        None,
-        now,
-    );
+    store
+        .pending
+        .file_reads
+        .insert((ws_key.clone(), "src/main.rs".into()), ReadStatus::Loading(2));
+    let failure = |seq| BridgeEvent::TextFileRead {
+        cwd: TEST_WORKSPACE_ROOT.into(),
+        path: "src\\main.rs".into(),
+        seq,
+        result: Err(RpcError::new("unavailable")),
+    };
+    assert!(!store.apply_bridge_event(failure(1), None, now));
+    assert!(store.apply_bridge_event(failure(2), None, now));
     assert_eq!(store.document_and_error(TEST_WORKSPACE_ROOT, "src/main.rs").1, Some("unavailable"));
     store.set_draft_text("wip".into());
     let draft_key = store.ui.drafts.attachment_target(TEST_SESSION_ID);
@@ -790,6 +794,7 @@ fn workspace_removed_cleans_collapsed_and_drafts_even_after_app_changed() {
         now,
     );
     assert!(!store.backend.prefs.sidebar_view.collapsed.contains(&ws_key));
+    assert!(!store.apply_bridge_event(failure(2), None, now));
     assert!(store.document_and_error(TEST_WORKSPACE_ROOT, "src/main.rs").1.is_none());
     assert!(!store.ui.drafts.get(TEST_SESSION_ID).has_content());
     assert!(!store.backend.prefs.viewport_anchors.contains_key(TEST_SESSION_ID));

@@ -30,6 +30,12 @@ pub fn workspace_doc_key(cwd: &str, path: &str) -> (String, String) {
     (workspace_key(cwd), normalize_path(path))
 }
 
+pub(crate) struct SkillDetail {
+    pub(crate) workspace: String,
+    pub(crate) path: String,
+    pub(crate) name: String,
+}
+
 fn strip_path_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     if prefix.is_empty() {
         return None;
@@ -375,6 +381,10 @@ impl FileTabState {
         self.tabs.iter().find(|tab| tab.id() == id)
     }
 
+    pub(super) fn has_document(&self, key: &(String, String)) -> bool {
+        self.tabs.iter().filter_map(FileTab::document_key).any(|other| &other == key)
+    }
+
     pub fn active_tab_mut(&mut self) -> Option<&mut FileTab> {
         let active = self.active_id.as_deref()?;
         self.tabs.iter_mut().find(|tab| tab.id() == active)
@@ -443,10 +453,7 @@ impl super::AppStore {
 
     pub(crate) fn document_and_error(&self, cwd: &str, path: &str) -> (Option<&TextDocument>, Option<&str>) {
         let key = workspace_doc_key(cwd, path);
-        let error = match self.pending.file_reads.get(&key) {
-            Some(super::LoadStatus::Error(err)) => Some(err.as_str()),
-            _ => None,
-        };
+        let error = self.pending.file_reads.get(&key).and_then(ReadStatus::error);
         (self.backend.open_documents.get(&key), error)
     }
 }

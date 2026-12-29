@@ -396,15 +396,18 @@ impl AppStore {
                 });
                 true
             }
-            BridgeEvent::TextFileRead { cwd, path, result } => {
+            BridgeEvent::TextFileRead { cwd, path, seq, result } => {
                 let key = workspace::workspace_doc_key(&cwd, &path);
+                if self.pending.file_reads.get(&key) != Some(&ReadStatus::Loading(seq)) {
+                    return false;
+                }
                 match result {
                     Ok(doc) => {
                         self.pending.file_reads.remove(&key);
                         self.backend.open_documents.insert(key, doc);
                     }
                     Err(err) => {
-                        self.pending.file_reads.insert(key, LoadStatus::Error(err.message));
+                        self.pending.file_reads.insert(key, ReadStatus::Failed(err.message));
                     }
                 }
                 true

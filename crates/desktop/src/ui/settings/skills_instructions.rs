@@ -5,7 +5,7 @@ use rune_kit::{Kit, TextArea, TextInput};
 use crate::icons::{ARROW_LEFT, CHEVRON_RIGHT, REFRESH_CW, SEARCH, lucide};
 use crate::state::AppStore;
 use crate::state::copy::workspace_name;
-use crate::state::workspace::workspace_key;
+use crate::state::workspace::{SkillDetail, workspace_key};
 use crate::theme::{RADIUS_LG, RADIUS_PILL, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
 use crate::ui::CachedTheme;
 
@@ -22,11 +22,10 @@ pub(crate) fn skills_section_view<S: 'static>(
     on_ui: impl for<'a> Fn(&'a mut S) -> &'a mut SettingsUi + Clone + 'static,
 ) -> El {
     let (tokens, kit) = (&theme.tokens, &theme.kit);
-    let root = store.settings_workspace();
-    if let Some(ref skill) = ui.selected_skill {
-        return skill_detail_view(skill, root, store, theme, ui, on_action);
+    if let Some(skill) = &store.ui.selected_skill {
+        return skill_detail_view(skill, store, theme, ui, on_action);
     }
-    let catalog = root.and_then(|r| store.backend.skills.latest(r));
+    let catalog = store.settings_workspace().and_then(|r| store.backend.skills.latest(r));
     let skill_loading = ui.skill_loading;
     let r_act = on_action.clone();
     let refresh_btn = el()
@@ -178,15 +177,14 @@ pub(crate) fn skills_section_view<S: 'static>(
 }
 
 pub(super) fn skill_detail_view<S: 'static>(
-    skill: &SkillMetadata,
-    root: Option<&str>,
+    skill: &SkillDetail,
     store: &AppStore,
     theme: &CachedTheme,
     ui: &SettingsUi,
     on_action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
 ) -> El {
     let (tokens, syn_theme, md_style) = (&theme.tokens, &theme.syntax_theme, &theme.markdown_style);
-    let (doc, doc_err) = root.map(|root| store.document_and_error(root, &skill.path)).unwrap_or_default();
+    let (doc, doc_err) = store.document_and_error(&skill.workspace, &skill.path);
     let (b_act, t_act) = (on_action.clone(), on_action.clone());
     let mut nav = row()
         .w_full()

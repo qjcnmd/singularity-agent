@@ -9,6 +9,7 @@ mod tests;
 use protocol::{HistoryItem, HistoryMessageRole};
 use rune::TextEdit;
 
+use crate::state::pending::ReadStatus;
 use crate::state::prefs::ViewportAnchor;
 use crate::state::workspace::workspace_key;
 use crate::state::{PendingAction, TimelineItem, TimelineRow};
@@ -191,7 +192,7 @@ pub fn resync_all(app: &mut DesktopApp) {
     app.store.backend.workspace_changes.clear(None);
     app.store.backend.context_preview.clear();
     app.store.pending.context_previews.clear();
-    app.store.pending.file_reads.retain(|_, status| status.is_loading());
+    app.store.pending.file_reads.retain(|_, status| matches!(status, ReadStatus::Loading(_)));
     app.images.clear_all_failures();
     if let Some(bridge) = app.bridge.as_ref() {
         app.store.resync(bridge);

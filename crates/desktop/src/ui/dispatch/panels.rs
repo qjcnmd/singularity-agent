@@ -139,8 +139,7 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
             ensure_data_loaded(app);
         }
         FilePanelAction::CloseTab(id) => {
-            let skill = app.settings.selected_skill.as_ref().map(|s| s.path.as_str());
-            app.store.close_file_tab(&id, skill);
+            app.store.close_file_tab(&id);
             app.file_panel.markdown_source_tabs.remove(&id);
             ensure_data_loaded(app);
         }
@@ -217,10 +216,9 @@ pub fn handle_file_panel(app: &mut DesktopApp, action: FilePanelAction) {
             }
         }
         FilePanelAction::RetryTab(id) => {
-            if let Some(key) = tabs.tab(&id).and_then(FileTab::document_key) {
-                app.store.pending.file_reads.remove(&key);
+            if let (Some(FileTab::File { cwd, path, .. }), Some(bridge)) = (tabs.tab(&id), &app.bridge) {
+                app.store.read_document(bridge, cwd.clone(), path.clone());
             }
-            ensure_data_loaded(app);
         }
         FilePanelAction::RetryDiff { cwd, path } => {
             if let Some(bridge) = &app.bridge {

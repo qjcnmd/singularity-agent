@@ -217,6 +217,7 @@ pub enum BridgeEvent {
     TextFileRead {
         cwd: String,
         path: String,
+        seq: u64,
         result: Result<TextDocument, RpcError>,
     },
     DirectoryPicked(Option<String>),
@@ -547,7 +548,7 @@ impl Bridge {
         mcp_remove(workspace_root: Option<String>, server_id: String) -> McpRemoved { workspace_root, server_id } => |s| s.mcp_remove(workspace_root.clone(), &server_id);
         mcp_reconnect(workspace_root: Option<String>, server_id: String) -> McpReconnected { workspace_root, server_id } => |s| s.mcp_reconnect(workspace_root.clone(), &server_id);
         list_skills(workspace_root: String, refresh: bool) -> SkillsListed { workspace_root } => |s| s.list_skills(workspace_root.clone(), refresh);
-        read_text_file(cwd: String, path: String) -> TextFileRead { cwd, path } => |s| s.read_text_file(cwd.clone(), path.clone());
+        read_text_file(cwd: String, path: String, seq: u64) -> TextFileRead { cwd, path, seq } => |s| s.read_text_file(cwd.clone(), path.clone());
     }
 
     pub fn pick_directory(&self) {

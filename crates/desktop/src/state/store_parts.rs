@@ -11,7 +11,7 @@ use super::pending::{
 use super::prefs::{PersistedView, PrefsDebouncer};
 use super::sync::SyncState;
 use super::timeline::{TimelineRow, TimelineSummary};
-use super::workspace::{FileTabState, WorkspaceChangesCache};
+use super::workspace::{FileTabState, SkillDetail, WorkspaceChangesCache};
 use super::{LoadStatus, QuestionDraft, ToastMessage};
 
 #[derive(Default)]
@@ -46,6 +46,7 @@ pub(crate) struct UiViewState {
     pub(crate) question_drafts: BTreeMap<String, QuestionDraft>,
     pub(crate) unread_sessions: BTreeSet<String>,
     pub(crate) settings_modal_open: bool,
+    pub(crate) selected_skill: Option<SkillDetail>,
     pub(crate) subagent_draft: Option<protocol::SubagentSettings>,
     pub(crate) decoded_image_queue: Vec<DecodedImageEvent>,
     pub(crate) reload_image_queue: Vec<crate::bridge::ImageDecodeKey>,
@@ -92,7 +93,7 @@ pub(crate) struct PendingRequests {
     pub(crate) subagent_settings_seq: Option<u64>,
     pub(crate) subagent_settings_error: Option<String>,
     pub(crate) discovery: Option<ModelDiscovery>,
-    pub(crate) file_reads: BTreeMap<(String, String), LoadStatus>,
+    pub(crate) file_reads: BTreeMap<(String, String), ReadStatus>,
     pub(crate) context_previews: BTreeMap<String, ReadStatus>,
     pub(crate) skills_errors: BTreeMap<String, String>,
     pub(crate) instructions_errors: BTreeMap<Option<String>, String>,

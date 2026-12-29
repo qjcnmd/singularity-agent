@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use rune::TextEdit;
 
-use crate::state::workspace::{normalize_path, workspace_doc_key, workspace_key};
+use crate::state::workspace::workspace_key;
 use crate::state::{PendingAction, SettingsCompletion};
 use crate::ui::settings::{DiscoveredModels, McpFormState, ModelFormState, ProviderFormState, optional_text};
 
@@ -40,6 +40,12 @@ fn fetch_skills(app: &mut DesktopApp, refresh: bool) {
         app.settings.skill_loading = true;
         app.settings.skill_error = None;
         bridge.list_skills(ws.to_owned(), refresh);
+    }
+}
+
+fn read_selected_skill(app: &mut DesktopApp) {
+    if let (Some(skill), Some(bridge)) = (&app.store.ui.selected_skill, &app.bridge) {
+        app.store.read_document(bridge, skill.workspace.clone(), skill.path.clone());
     }
 }
 
@@ -309,24 +315,14 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         SettingsAction::RefreshSkills => fetch_skills(app, true),
         SettingsAction::SelectSkill(skill) => {
             app.settings.skill_detail_enter.restart();
-            if let (Some(ws), Some(bridge)) = (app.store.settings_workspace(), app.bridge.as_ref()) {
-                bridge.read_text_file(ws.to_owned(), normalize_path(&skill.path));
-            }
-            app.settings.selected_skill = Some(skill);
+            app.store.select_skill(Some(skill));
+            read_selected_skill(app);
         }
-        SettingsAction::BackToSkills => app.settings.selected_skill = None,
+        SettingsAction::BackToSkills => app.store.select_skill(None),
         SettingsAction::ToggleSkillSource => {
             app.settings.skill_show_source = !app.settings.skill_show_source;
         }
-        SettingsAction::RetrySkillDetail => {
-            if let (Some(skill), Some(ws), Some(bridge)) =
-                (app.settings.selected_skill.as_ref(), app.store.settings_workspace(), app.bridge.as_ref())
-            {
-                let ws = ws.to_owned();
-                app.store.pending.file_reads.remove(&workspace_doc_key(&ws, &skill.path));
-                bridge.read_text_file(ws, normalize_path(&skill.path));
-            }
-        }
+        SettingsAction::RetrySkillDetail => read_selected_skill(app),
         SettingsAction::SelectInstructionsTarget(target) => {
             app.store.pending.instructions_save_seq = None;
             app.settings.instructions_error = None;
@@ -350,6 +346,12 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
 
 pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
     app.settings.invalidate_discovery_if_changed(&mut app.store);
+
+    if let Some(skill) = &app.store.ui.selected_skill
+        && app.store.settings_workspace().is_none_or(|root| workspace_key(root) != skill.workspace)
+    {
+        app.store.select_skill(None);
+    }
 
     let current_inst_key = app.settings.instructions_key();
     if app.store.ui.settings_modal_open {
