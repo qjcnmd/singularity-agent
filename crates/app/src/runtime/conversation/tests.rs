@@ -161,39 +161,38 @@ async fn shutdown_waits_for_auxiliary_workers_to_finish() {
         model: "demo".into(),
         reasoning: None,
     };
-    let TestActor { _tmp, mailbox, mailbox_rx, actor, .. } = build_actor("quiesce-auxiliary", selection);
-    let (started_tx, started_rx) = oneshot::channel();
+    let TestActor { _tmp, mailbox, mailbox_rx, mut actor, .. } = build_actor("quiesce-auxiliary", selection);
     let (release_tx, release_rx) = oneshot::channel();
-    mailbox
-        .send(Command::new(Immediate, move |actor| {
-            actor.workers.spawn(WorkerKind::Auxiliary, async move {
-                let _ = started_tx.send(());
-                let _ = release_rx.await;
-            });
-        }))
-        .expect("spawn auxiliary worker");
+    actor.workers.spawn(WorkerKind::Auxiliary, async move {
+        let _ = release_rx.await;
+    });
     let actor_task = tokio::spawn(actor.run(mailbox_rx));
-    started_rx.await.expect("auxiliary worker started");
 
-    let (quiesce_tx, quiesce_rx) = oneshot::channel();
+    let (quiesce_tx, mut quiesce_rx) = oneshot::channel();
     mailbox.send(Command::shutdown(false, Some(quiesce_tx))).expect("request quiesce");
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     mailbox.send(Command::shutdown(true, Some(shutdown_tx))).expect("request shutdown");
-    let early = tokio::time::timeout(std::time::Duration::from_millis(120), &mut shutdown_rx).await;
-    assert!(early.is_err(), "quiesce must not finish while an auxiliary worker still holds files");
+    let (barrier, reached) = oneshot::channel();
+    mailbox
+        .send(Command::new(Immediate, move |actor| {
+            assert!(actor.lifecycle.is_shutting_down());
+            assert!(!actor.workers.pending().any(|kind| matches!(kind, WorkerKind::BackgroundShutdown)));
+            let _ = barrier.send(());
+        }))
+        .expect("enqueue shutdown barrier");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        reached.await.expect("both shutdown requests handled");
+        for reply in [&mut quiesce_rx, &mut shutdown_rx] {
+            assert!(matches!(reply.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        }
 
-    release_tx.send(()).expect("release auxiliary worker");
-    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), shutdown_rx)
-        .await
-        .expect("shutdown completes once auxiliary worker drains")
-        .expect("shutdown reply");
-    assert!(reply.is_ok(), "shutdown failed: {reply:?}");
-    assert_eq!(quiesce_rx.await.expect("quiesce reply"), reply);
-    tokio::time::timeout(std::time::Duration::from_secs(2), actor_task)
-        .await
-        .expect("actor exits")
-        .expect("actor task");
-    let _ = _tmp;
+        release_tx.send(()).expect("release auxiliary worker");
+        assert_eq!(shutdown_rx.await.expect("shutdown reply"), Ok(()));
+        assert_eq!(quiesce_rx.await.expect("quiesce reply"), Ok(()));
+        actor_task.await.expect("actor exits");
+    })
+    .await
+    .expect("shutdown completes once auxiliary worker drains");
 }
 
 #[tokio::test]

@@ -98,10 +98,7 @@ impl SessionActor {
         let collaboration =
             agent::agent::Collaboration::root(steering_inbox.clone(), writer.clone(), move || {
                 if let Some(mailbox) = changes.upgrade() {
-                    let _ = mailbox.send(Command::new(Immediate, |actor| {
-                        actor.on_subagents_updated();
-                        actor.begin_pending_operation();
-                    }));
+                    let _ = mailbox.send(Command::new(Immediate, Self::on_subagents_updated));
                 }
             });
         let handles = SessionHandles::new(

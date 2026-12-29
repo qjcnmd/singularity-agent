@@ -46,11 +46,7 @@ impl SessionActor {
     pub(super) fn on_background_update(&mut self, update: agent::tools::BashTaskUpdate) {
         match update {
             agent::tools::BashTaskUpdate::Updated(task) => {
-                let running = task.state.is_running();
                 self.publish_background_task(task.into());
-                if !running {
-                    self.begin_pending_operation();
-                }
             }
             agent::tools::BashTaskUpdate::Failed { task, error } => {
                 self.set_background_failure(error);
