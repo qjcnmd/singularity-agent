@@ -720,22 +720,22 @@ async fn bad_mcp_entry_does_not_break_preview_or_subagent_settings() {
         .find(|state| state.pointer("/server/serverId").and_then(Value::as_str) == Some("broken"))
         .expect("broken state");
     assert_eq!(broken.pointer("/connection/status").and_then(Value::as_str), Some("failed"));
-    assert!(
-        broken
-            .pointer("/connection/error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.contains("配置无效"))
-    );
+    let error = broken.pointer("/connection/error").and_then(Value::as_str);
+    assert_eq!(error, Some("MCP 配置无效。"));
 
     let preview = client.rpc_ok("context.preview", json!({ "workspaceRoot": ws })).await;
-    let preview_ids: Vec<&str> = preview
+    let mcp_modules: Vec<_> = preview
         .as_array()
         .expect("preview array")
         .iter()
-        .filter_map(|module| module.get("id").and_then(Value::as_str))
-        .filter(|id| id.starts_with("mcp:"))
+        .filter(|module| module["id"].as_str().is_some_and(|id| id.starts_with("mcp:")))
         .collect();
-    assert_eq!(preview_ids, vec!["mcp:broken", "mcp:remote"]);
+    let [broken, remote] = mcp_modules.as_slice() else {
+        panic!("expected two MCP modules")
+    };
+    assert_eq!(broken["id"], "mcp:broken");
+    assert_eq!(broken["detail"].as_str(), error);
+    assert_eq!(remote["id"], "mcp:remote");
     let options = client.rpc_ok("subagent.settingsRead", json!({})).await;
     let mcp_options: Vec<&str> = options
         .get("mcp")

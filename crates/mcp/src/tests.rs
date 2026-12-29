@@ -614,20 +614,27 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
         assert!(!serialized.contains(leaked), "RPC state leaked `{leaked}`: {serialized}");
     }
     let malformed = [
-        "broken",
-        "badheaders",
-        "badenv",
-        "badname",
-        "badurl",
-        "unparsed",
-        "Authorization: Bearer id-secret",
-    ]
-    .map(str::to_owned);
-    let discovery = manager.discover_only(&ws, &tokio_util::sync::CancellationToken::new(), &malformed).await;
+        ("broken", "MCP 配置无效。"),
+        ("badheaders", "MCP 配置无效。"),
+        ("badenv", "MCP 配置无效。"),
+        ("badname", "请求头名称无效。"),
+        ("badurl", "请填写完整的 HTTP 或 HTTPS 地址。"),
+        ("unparsed", "请填写完整的 HTTP 或 HTTPS 地址。"),
+        ("Authorization: Bearer id-secret", "MCP 配置无效。"),
+    ];
+    let ids = malformed.map(|(id, _)| id.to_owned());
+    let discovery = manager.discover_only(&ws, &tokio_util::sync::CancellationToken::new(), &ids).await;
     assert_eq!(discovery.servers.len(), malformed.len());
-    for server in discovery.servers {
-        let prompt = server.prompt.expect("unavailable server prompt");
-        assert!(prompt.contains("配置无效"));
+    for (id, expected) in malformed {
+        let state = states.iter().find(|state| state.server.server_id == id).expect("entry state");
+        assert!(
+            matches!(&state.connection, protocol::McpConnectionState::Failed { error } if error == expected),
+            "{id} must carry its own configuration error"
+        );
+        let server = discovery.servers.iter().find(|server| server.id == id).expect("discovery");
+        assert_eq!(server.error.as_deref(), Some(expected));
+        let prompt = server.prompt.as_deref().expect("unavailable server prompt");
+        assert_eq!(prompt.lines().last(), Some(expected));
         assert!(!prompt.contains("-secret"), "MCP discovery leaked a malformed credential");
     }
     let remote = states.iter().find(|state| state.server.server_id == "remote").expect("remote state");
@@ -641,14 +648,6 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
         assert_eq!(value, protocol::MCP_REDACTED_SECRET);
     }
     assert_eq!(headers.len(), 2);
-    for id in &malformed {
-        let state = states.iter().find(|state| state.server.server_id == *id).expect("entry state");
-        assert!(
-            matches!(&state.connection, protocol::McpConnectionState::Failed { error }
-                if error.contains("配置无效") && !error.contains("-secret")),
-            "{id} must carry its own configuration error"
-        );
-    }
 
     for (id, target, reuse_headers) in [
         ("remote", "https://other.example.com/rpc", true),
@@ -686,7 +685,7 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
         serde_json::from_str(&std::fs::read_to_string(home.join("mcp.json")).expect("read disk"))
             .expect("parse disk");
     assert_eq!(disk["mcpServers"]["shortcut"]["url"], raw["mcpServers"]["shortcut"]["url"]);
-    for id in &malformed {
+    for id in &ids {
         assert_eq!(disk["mcpServers"][id], raw["mcpServers"][id], "preserve invalid entry {id}");
     }
     assert_eq!(
@@ -747,10 +746,7 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
         .expect("a broken entry must not block saving its repair");
     let repaired = manager.list(&ws).await.expect("list after repair");
     let broken = repaired.iter().find(|state| state.server.server_id == "broken").expect("repaired entry");
-    assert!(
-        !matches!(&broken.connection, protocol::McpConnectionState::Failed { error } if error.contains("配置无效")),
-        "repaired entry must no longer report a configuration error"
-    );
+    assert!(matches!(broken.connection, protocol::McpConnectionState::NotConnected));
     let new_with_placeholder = protocol::McpServerInput {
         server_id: "fresh".into(),
         startup_timeout_sec: 30,

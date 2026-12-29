@@ -65,6 +65,7 @@ pub enum SettingsCompletion {
         server_id: String,
         error: Option<String>,
     },
+    SubagentSaveFailed(String),
     InstructionsSaved {
         target: Option<String>,
         content: String,

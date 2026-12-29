@@ -71,7 +71,6 @@ pub fn take_suffix_for_tokens(text: &str, max_tokens: u64) -> &str {
     &text[start..]
 }
 
-// The ASCII fast path only needs to inspect the bytes it would keep.
 fn token_budget(text: &str, max_tokens: u64) -> (u64, usize) {
     let sixths = max_tokens.saturating_mul(TOKEN_SIXTHS_DENOM);
     let ascii = usize::try_from(sixths / ASCII_TOKEN_SIXTHS).unwrap_or(usize::MAX);

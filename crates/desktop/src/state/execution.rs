@@ -47,7 +47,7 @@ impl SubagentDetail {
     }
 
     pub(super) fn update(&mut self, event: Option<TurnEvent>) {
-        // Release row references before mutating the shared turn.
+        // Drop cached TimelineRow Arc<ThreadTurn> handles before Arc::make_mut clones the turn.
         self.invalidate_timeline();
         let (Some(event), Some(Ok(history))) = (event, &mut self.history) else {
             self.seq = None;

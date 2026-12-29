@@ -325,31 +325,31 @@ impl McpFormState {
     pub(crate) fn server(&self, store: &AppStore) -> Result<McpServerInput, String> {
         let id = self.server_id.text.trim();
         if id.is_empty() {
-            return Err("请输入 MCP 服务 ID。".to_owned());
+            return Err("请输入名称。".to_owned());
         }
         if self.is_new
             && let Some(servers) = store.backend.mcp_servers.get(&store.active_workspace().map(workspace_key))
             && servers.iter().any(|s| s.server.server_id == id)
         {
-            return Err(format!("MCP 服务 ID “{id}” 已存在。"));
+            return Err("名称已存在。".to_owned());
         }
 
         let timeout = |field: &TextEdit| field.text.trim().parse::<u64>().ok().filter(|&value| value > 0);
-        let startup_timeout_sec = timeout(&self.startup_timeout).ok_or("启动超时须为正整数秒。")?;
-        let tool_timeout_sec = timeout(&self.tool_timeout).ok_or("工具超时须为正整数秒。")?;
+        let startup_timeout_sec = timeout(&self.startup_timeout).ok_or("连接超时须为正整数秒。")?;
+        let tool_timeout_sec = timeout(&self.tool_timeout).ok_or("调用超时须为正整数秒。")?;
         let transport = match self.transport_kind {
             McpTransportKind::Stdio => McpTransportConfig::Stdio {
                 command: self.command.text.trim().to_owned(),
                 args: serde_json::from_str(&self.args_json.text)
-                    .map_err(|e| format!("参数 JSON 无效：{e}"))?,
+                    .map_err(|e| mcp_json_error("参数", "字符串数组", &e))?,
                 cwd: optional_text(&self.cwd),
                 env: serde_json::from_str(&self.env_json.text)
-                    .map_err(|e| format!("环境变量 JSON 无效：{e}"))?,
+                    .map_err(|e| mcp_json_error("环境变量", "值为字符串的对象", &e))?,
             },
             McpTransportKind::Http => McpTransportConfig::Http {
                 url: self.url.text.trim().to_owned(),
                 headers: serde_json::from_str(&self.headers_json.text)
-                    .map_err(|e| format!("请求头 JSON 无效：{e}"))?,
+                    .map_err(|e| mcp_json_error("请求头", "值为字符串的对象", &e))?,
             },
         };
         Ok(McpServerInput {
@@ -358,6 +358,14 @@ impl McpFormState {
             startup_timeout_sec,
             tool_timeout_sec,
         })
+    }
+}
+
+fn mcp_json_error(field: &str, expected: &str, error: &serde_json::Error) -> String {
+    if error.is_data() {
+        format!("{field}须为{expected}。")
+    } else {
+        format!("{field} JSON 格式有误（第 {} 行，第 {} 列）。", error.line(), error.column())
     }
 }
 

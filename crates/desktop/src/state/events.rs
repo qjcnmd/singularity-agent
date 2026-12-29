@@ -309,7 +309,11 @@ impl AppStore {
                         self.ui.subagent_draft = None;
                     }
                     Err(error) => {
-                        self.push_toast(error.message.clone());
+                        if self.ui.subagent_draft.is_some() {
+                            self.pending
+                                .settings_completions
+                                .push(SettingsCompletion::SubagentSaveFailed(error.message.clone()));
+                        }
                         self.pending.subagent_settings_error = Some(error.message);
                     }
                 }

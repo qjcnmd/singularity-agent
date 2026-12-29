@@ -465,7 +465,7 @@ async fn collect_git_child(
         child_stdout.take(limit.saturating_add(1) as u64).read_to_end(&mut stdout).await?;
         let truncated = stdout.len() > limit;
         if truncated {
-            // Stop the producer before waiting for its stderr to close.
+            // Git can block on a full stdout pipe and keep stderr open indefinitely.
             let _ = child.start_kill();
             stdout.truncate(limit);
         }

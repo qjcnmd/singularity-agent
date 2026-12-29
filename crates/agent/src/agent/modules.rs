@@ -506,9 +506,7 @@ pub fn preview(
         let detail = match server.connection {
             protocol::McpConnectionState::NotConnected => "尚未连接，创建任务时才会连接".to_string(),
             protocol::McpConnectionState::Connecting => "连接中…".to_string(),
-            protocol::McpConnectionState::Failed { error } => {
-                mcp_server_detail(Some(&error), std::iter::empty::<&str>())
-            }
+            protocol::McpConnectionState::Failed { error } => error,
             protocol::McpConnectionState::Connected { tools } => {
                 mcp_server_detail(None, tools.iter().map(|tool| tool.name.as_str()))
             }
@@ -528,7 +526,7 @@ pub fn preview(
 
 fn mcp_server_detail(error: Option<&str>, tool_names: impl Iterator<Item = impl AsRef<str>>) -> String {
     if let Some(error) = error {
-        return format!("连接失败：{error}");
+        return error.to_owned();
     }
     let mut count = 0usize;
     let mut list = String::new();

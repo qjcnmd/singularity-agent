@@ -54,14 +54,11 @@ impl Entry {
     fn parse(id: &str, raw: Value) -> Self {
         let parsed = ServerConfig::deserialize(&raw)
             // Serde type errors can quote credentials verbatim in the discovery prompt.
-            .map_err(|_| McpError::new("MCP 服务器的配置字段无效。"))
+            .map_err(|_| McpError::new("MCP 配置无效。"))
             .and_then(|server| server.validate(id, Credentials::OnDisk));
         match parsed {
             Ok(server) => Self::Valid(server),
-            Err(error) => Self::Invalid {
-                raw,
-                error: McpError::new(format!("MCP 配置无效：{error}")),
-            },
+            Err(error) => Self::Invalid { raw, error },
         }
     }
 
@@ -72,7 +69,6 @@ impl Entry {
         }
     }
 
-    /// Recover editable fields and stored credentials together, even for an invalid entry.
     fn form_values(&self) -> Cow<'_, ServerConfig> {
         match self {
             Self::Valid(server) => Cow::Borrowed(&server.config),
@@ -226,24 +222,21 @@ impl ServerConfig {
             }
             McpTransportConfig::Http { url, headers } => {
                 let parsed = reqwest::Url::parse(url)
-                    .map_err(|error| McpError::new(format!("MCP 服务器 {id} 地址无效：{error}")))?;
-                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-                    return Err(McpError::new(format!(
-                        "MCP 服务器 {id} 地址必须是有效的 HTTP 或 HTTPS URL。"
-                    )));
-                }
+                    .ok()
+                    .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+                    .ok_or_else(|| McpError::new("请填写完整的 HTTP 或 HTTPS 地址。"))?;
                 if let Credentials::Submitted { previous } = credentials {
                     reuse_http(previous, &parsed, url, headers)?;
                 }
                 for (key, value) in headers {
                     // A malformed key may contain an entire pasted Authorization header.
                     let name = HeaderName::from_bytes(key.as_bytes())
-                        .map_err(|error| McpError::new(format!("MCP 服务器 {id} 请求头名称无效：{error}")))?;
-                    let mut value = HeaderValue::from_str(value)
-                        .map_err(|error| McpError::new(format!("MCP 服务器 {id} 请求头值无效：{error}")))?;
+                        .map_err(|_| McpError::new("请求头名称无效。"))?;
+                    let mut value =
+                        HeaderValue::from_str(value).map_err(|_| McpError::new("请求头值无效。"))?;
                     value.set_sensitive(true);
                     if http_headers.insert(name, value).is_some() {
-                        return Err(McpError::new(format!("MCP 服务器 {id} 请求头名称重复。")));
+                        return Err(McpError::new("请求头名称重复。"));
                     }
                 }
             }
@@ -363,16 +356,16 @@ pub(crate) fn read(home: &Path) -> Result<Configuration, McpError> {
         McpError::new(format!("mcp.json 格式无效（第 {} 行，第 {} 列）。", error.line(), error.column()))
     })?;
     let Value::Object(mut object) = root else {
-        return Err(McpError::new("mcp.json 格式无效：顶层必须是对象。"));
+        return Err(McpError::new("mcp.json 顶层必须是对象。"));
     };
     if object.keys().any(|key| key != "mcpServers") {
-        return Err(McpError::new("mcp.json 包含未知字段，顶层只允许 mcpServers。"));
+        return Err(McpError::new("mcp.json 顶层只允许 mcpServers 字段。"));
     }
     let Some(raw_servers) = object.remove("mcpServers") else {
         return Ok(Configuration::default());
     };
     let Value::Object(raw_servers) = raw_servers else {
-        return Err(McpError::new("mcp.json 格式无效：mcpServers 必须是对象。"));
+        return Err(McpError::new("mcp.json 中的 mcpServers 必须是对象。"));
     };
     let mut servers = BTreeMap::new();
     for (id, raw) in raw_servers {

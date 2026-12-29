@@ -23,7 +23,6 @@ fn rgba_bytes(width: u32, height: u32) -> usize {
 #[derive(Debug, Default)]
 pub(crate) struct PixelCache<K> {
     entries: BTreeMap<K, Pixels>,
-    // Only 24 or 32 entries. Keep accounting next to the eviction order.
     order: Vec<(K, usize)>,
 }
 

@@ -653,6 +653,51 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
     assert_eq!(app.settings.mcp_editor.as_ref().unwrap().save, McpSave::Idle);
     assert!(app.store.ui.toasts.iter().any(|toast| toast.message == "previous save failed"));
 
+    let toast_count = app.store.ui.toasts.len();
+    handle_settings(&mut app, SettingsAction::CloseMcpEditor);
+    handle_settings(&mut app, SettingsAction::SelectSection(crate::ui::settings::SettingsSection::Mcp));
+    app.store.apply_bridge_event(
+        BridgeEvent::McpSaved {
+            workspace_root: None,
+            server_id: "mcp-a".into(),
+            result: Err(RpcError::new("closed editor save failed")),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert_eq!(app.settings.mcp_list_error.as_deref(), Some("closed editor save failed"));
+    assert_eq!(
+        app.store.ui.toasts.len(),
+        toast_count,
+        "on-page MCP failure must not duplicate as a toast"
+    );
+    handle_settings(
+        &mut app,
+        SettingsAction::SelectSection(crate::ui::settings::SettingsSection::Appearance),
+    );
+    handle_settings(&mut app, SettingsAction::SelectSection(crate::ui::settings::SettingsSection::Mcp));
+    assert_eq!(app.settings.mcp_list_error.as_deref(), Some("closed editor save failed"));
+    handle_settings(&mut app, SettingsAction::RetryLoadMcp);
+    assert_eq!(app.settings.mcp_list_error, None);
+
+    handle_settings(
+        &mut app,
+        SettingsAction::SelectSection(crate::ui::settings::SettingsSection::Appearance),
+    );
+    app.store.apply_bridge_event(
+        BridgeEvent::McpSaved {
+            workspace_root: None,
+            server_id: "mcp-a".into(),
+            result: Err(RpcError::new("off-tab save failed")),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert_eq!(app.settings.mcp_list_error, None);
+    assert!(app.store.ui.toasts.iter().any(|toast| toast.message == "off-tab save failed"));
+
     app.store.backend.instructions.insert(
         None,
         TextDocument {
@@ -783,9 +828,82 @@ fn settings_close_waits_for_every_save_item() {
     assert!(!app.store.ui.settings_modal_open, "settled saves allow closing Settings");
 
     app.store.open_settings();
+    handle_settings(&mut app, SettingsAction::SelectSection(crate::ui::settings::SettingsSection::Subagents));
     app.store.pending.subagent_settings_seq = Some(1);
+    app.store.apply_bridge_event(
+        BridgeEvent::SubagentSettings {
+            seq: 1,
+            result: Err(RpcError::new("subagent read failed")),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert_eq!(app.store.pending.subagent_settings_error.as_deref(), Some("subagent read failed"));
+    assert!(app.store.ui.toasts.iter().all(|toast| toast.message != "subagent read failed"));
+
+    app.store.pending.subagent_settings_seq = Some(2);
+    app.store.ui.subagent_draft = Some(protocol::SubagentSettings::default());
+    app.store.apply_bridge_event(
+        BridgeEvent::SubagentSettings {
+            seq: 2,
+            result: Err(RpcError::new("subagent on-tab save failed")),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert_eq!(app.store.pending.subagent_settings_error.as_deref(), Some("subagent on-tab save failed"));
+    assert!(app.store.ui.toasts.iter().all(|toast| toast.message != "subagent on-tab save failed"));
+
+    handle_settings(
+        &mut app,
+        SettingsAction::SelectSection(crate::ui::settings::SettingsSection::Appearance),
+    );
+    app.store.pending.subagent_settings_seq = Some(3);
+    app.store.apply_bridge_event(
+        BridgeEvent::SubagentSettings {
+            seq: 3,
+            result: Err(RpcError::new("subagent off-tab save failed")),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert_eq!(app.store.pending.subagent_settings_error.as_deref(), Some("subagent off-tab save failed"));
+    assert!(app.store.ui.toasts.iter().any(|toast| toast.message == "subagent off-tab save failed"));
+
+    app.store.ui.subagent_draft = None;
+    app.store.pending.subagent_settings_seq = Some(4);
     handle_settings(&mut app, SettingsAction::Close);
     assert!(!app.store.ui.settings_modal_open, "reading subagent settings allows closing Settings");
+    app.store.apply_bridge_event(
+        BridgeEvent::SubagentSettings {
+            seq: 4,
+            result: Err(RpcError::new("subagent closed read failed")),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert!(app.store.ui.toasts.iter().all(|toast| toast.message != "subagent closed read failed"));
+
+    app.store.pending.subagent_settings_seq = Some(5);
+    app.store.ui.subagent_draft = Some(protocol::SubagentSettings::default());
+    app.store.apply_bridge_event(
+        BridgeEvent::SubagentSettings {
+            seq: 5,
+            result: Err(RpcError::new("subagent save failed")),
+        },
+        None,
+        Instant::now(),
+    );
+    sync_after_state_change(&mut app);
+    assert_eq!(app.store.pending.subagent_settings_error.as_deref(), Some("subagent save failed"));
+    assert!(
+        app.store.ui.toasts.iter().any(|toast| toast.message == "subagent save failed"),
+        "background subagent save failure must still notify after Settings closes"
+    );
 
     app.store.open_settings();
     assert!(app.store.begin_pending(PendingAction::SaveWebSearch));

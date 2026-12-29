@@ -388,7 +388,14 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
             SettingsCompletion::McpSaved { server_id, error } => {
                 needs_context_refresh |= error.is_none();
                 let Some(form) = app.settings.mcp_editor.as_mut() else {
-                    app.settings.mcp_list_error = error;
+                    let on_mcp = app.store.ui.settings_modal_open
+                        && app.settings.active_section == SettingsSection::Mcp;
+                    if on_mcp || error.is_none() {
+                        app.settings.mcp_list_error = error;
+                    } else if let Some(err) = error {
+                        app.settings.mcp_list_error = None;
+                        app.store.push_toast(err);
+                    }
                     continue;
                 };
                 match (form.take_submission(&server_id), error) {
@@ -397,6 +404,13 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
                     (Some(hash), None) if hash == form.input_hash() => app.settings.mcp_editor = None,
                     (Some(_), None) => form.is_new = false,
                     (None, None) => {}
+                }
+            }
+            SettingsCompletion::SubagentSaveFailed(err) => {
+                let on_subagents = app.store.ui.settings_modal_open
+                    && app.settings.active_section == SettingsSection::Subagents;
+                if !on_subagents {
+                    app.store.push_toast(err);
                 }
             }
             SettingsCompletion::InstructionsSaved { target, content } => {
