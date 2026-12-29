@@ -586,6 +586,8 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
                 "toolTimeoutSec": 20
             },
             "broken": { "type": "stdio", "command": 123 },
+            "badheaders": { "type": "http", "url": "https://example.com", "headers": "Bearer header-secret" },
+            "badenv": { "type": "stdio", "command": "node", "env": "API_KEY=env-secret" },
             "badurl": { "type": "http", "url": "ftp://mcp.example.com/rpc" },
             "unparsed": { "type": "http", "url": "bad", "headers": { "Authorization": "Bearer bearer-secret" } }
         }
@@ -594,8 +596,23 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
     let manager = crate::McpManager::open(home.clone());
     let states = manager.list(&ws).await.expect("a malformed entry must not fail the list");
     let serialized = serde_json::to_string(&states).expect("serialize states");
-    for leaked in ["topsecret", "querysecret", "bearer-secret", "trace-value"] {
+    for leaked in [
+        "topsecret",
+        "querysecret",
+        "bearer-secret",
+        "trace-value",
+        "header-secret",
+        "env-secret",
+    ] {
         assert!(!serialized.contains(leaked), "RPC state leaked `{leaked}`: {serialized}");
+    }
+    let malformed = ["badheaders".to_owned(), "badenv".to_owned()];
+    let discovery = manager.discover_only(&ws, &tokio_util::sync::CancellationToken::new(), &malformed).await;
+    assert_eq!(discovery.servers.len(), malformed.len());
+    for server in discovery.servers {
+        let prompt = server.prompt.expect("unavailable server prompt");
+        assert!(prompt.contains("配置无效"));
+        assert!(!prompt.contains("header-secret") && !prompt.contains("env-secret"));
     }
     let remote = states.iter().find(|state| state.server.server_id == "remote").expect("remote state");
     assert_eq!(remote.server.startup_timeout_sec, 10);
@@ -648,7 +665,7 @@ async fn rpc_redacts_mcp_credentials_reuses_them_and_isolates_bad_entries() {
     let disk: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(home.join("mcp.json")).expect("read disk"))
             .expect("parse disk");
-    for id in ["broken", "badurl", "unparsed"] {
+    for id in ["broken", "badurl", "unparsed", "badheaders", "badenv"] {
         assert_eq!(disk["mcpServers"][id], raw["mcpServers"][id], "preserve invalid entry {id}");
     }
     assert_eq!(

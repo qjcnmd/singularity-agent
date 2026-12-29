@@ -35,7 +35,8 @@ impl Serialize for Entry {
 impl Entry {
     fn parse(id: &str, raw: Value) -> Self {
         let parsed = ServerConfig::deserialize(&raw)
-            .map_err(|error| McpError::new(format!("MCP 服务器 {id} 配置无效：{error}")))
+            // Serde type errors can quote credentials verbatim in the discovery prompt.
+            .map_err(|_| McpError::new(format!("MCP 服务器 {id} 的配置字段无效。")))
             .and_then(|server| server.validate(id).map(|()| server));
         match parsed {
             Ok(server) => Self::Valid(server),
