@@ -1052,7 +1052,7 @@ fn model_selection_prefers_pending_selection_while_running() {
     read.runtime.phase = SessionPhase::Running;
     read.runtime.pending_selection = Some(queued.clone());
     store.apply_session_read_ok(read);
-    assert_eq!(store.model_selection().as_ref(), Some(&queued));
+    assert_eq!(store.model_selection(), Some(&queued));
 }
 
 #[test]

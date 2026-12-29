@@ -1,12 +1,12 @@
 use std::time::Instant;
 
-use protocol::{ContextGroup, HistoryItem, ImageUpload, MessageInput, ModelSelection, SessionRewindParams};
+use protocol::{ContextGroup, HistoryItem, ImageUpload, MessageInput, SessionRewindParams};
 use rune::TextEdit;
 
 use crate::bridge::ImageDecodeKey;
 use crate::state::annotations::AnnotationJumpTarget;
 use crate::state::drafts::{DraftImage, InputTriggerKind};
-use crate::state::models::selected_model;
+use crate::state::models::model_choice;
 use crate::state::workspace::workspace_key;
 use crate::ui::composer::{CapsulePopover, active_candidate};
 
@@ -398,43 +398,36 @@ pub fn handle_diagram(app: &mut DesktopApp, action: DiagramViewerAction) {
 }
 
 pub fn handle_model_picker(app: &mut DesktopApp, action: ModelPickerAction) {
-    match action {
-        ModelPickerAction::SelectModel { .. }
-        | ModelPickerAction::SetEffort(_)
-        | ModelPickerAction::ToggleEffort => {
-            if let Some(next) = action.selection(app.model_catalog(), app.current_selection()) {
-                apply_model_selection(app, next);
+    let selection = match action {
+        ModelPickerAction::SelectModel { provider_id, model_id } => model_choice(
+            app.store.model_catalog(),
+            provider_id,
+            model_id,
+            app.store.model_selection().and_then(|s| s.reasoning.as_ref()),
+        ),
+        ModelPickerAction::SetEffort(effort) => {
+            let Some(mut selection) = app.store.model_selection().cloned() else {
+                return;
+            };
+            selection.reasoning = Some(effort);
+            selection
+        }
+        ModelPickerAction::ToggleEffort => {
+            let Some(mut selection) = app.store.model_selection().cloned() else {
+                return;
+            };
+            let off = selection.reasoning.as_deref() == Some("off");
+            selection.reasoning = Some(if off { "on" } else { "off" }.to_owned());
+            selection
+        }
+        ModelPickerAction::Close | ModelPickerAction::OpenSettingsModels => {
+            app.model_picker.set_open(false, app.reduced_motion.get());
+            if action == ModelPickerAction::OpenSettingsModels {
+                open_settings_section(app, SettingsSection::Models);
             }
+            return;
         }
-        ModelPickerAction::Close => {
-            app.model_picker.set_open(false, app.reduced_motion.get());
-        }
-        ModelPickerAction::OpenSettingsModels => {
-            app.model_picker.set_open(false, app.reduced_motion.get());
-            open_settings_section(app, SettingsSection::Models);
-        }
-    }
-}
-
-pub(crate) fn rect_close(prev: Option<[f32; 4]>, next: [f32; 4]) -> bool {
-    prev.is_some_and(|p| (0..4).all(|i| (p[i] - next[i]).abs() <= 0.5))
-}
-
-pub(crate) fn sync_picker_effort(app: &mut DesktopApp, instant: bool) {
-    let sel = app.current_selection();
-    let update = selected_model(app.model_catalog(), sel.as_ref()).map(|cur| {
-        let variants = crate::state::models::sort_reasoning_variants(cur.model.reasoning_variants.as_deref());
-        let idx = cur.effort.and_then(|e| variants.iter().position(|v| v == e)).unwrap_or(0);
-        (variants.len(), idx, cur.effort.map(str::to_owned))
-    });
-    if let Some((len, idx, label)) = update {
-        let rm = app.reduced_motion.get();
-        app.model_picker.effort.sync_target(len, idx, instant || rm);
-        app.model_picker.effort.sync_label(label.as_deref(), rm);
-    }
-}
-
-fn apply_model_selection(app: &mut DesktopApp, selection: ModelSelection) {
+    };
     if let Some(sid) = app.store.active_session_id().map(str::to_owned) {
         if let Some(bridge) = app.bridge.as_ref() {
             app.store.update_session_settings(sid, selection, bridge);
@@ -446,4 +439,14 @@ fn apply_model_selection(app: &mut DesktopApp, selection: ModelSelection) {
         }
     }
     sync_picker_effort(app, false);
+}
+
+pub(crate) fn rect_close(prev: Option<[f32; 4]>, next: [f32; 4]) -> bool {
+    prev.is_some_and(|p| (0..4).all(|i| (p[i] - next[i]).abs() <= 0.5))
+}
+
+pub(crate) fn sync_picker_effort(app: &mut DesktopApp, instant: bool) {
+    if let Some(current) = app.store.selected_model() {
+        app.model_picker.sync_effort(&current, instant, app.reduced_motion.get());
+    }
 }

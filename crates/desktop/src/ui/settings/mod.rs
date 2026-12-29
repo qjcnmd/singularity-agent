@@ -613,7 +613,7 @@ pub(crate) fn format_model_summary(m: &ModelConfigurationInput) -> String {
         parts.push(format!("{} 上下文", format_token_count(u64::from(ctx))));
     }
     if let Some(v) = m.reasoning_variants.as_ref().filter(|v| !v.is_empty()) {
-        parts.push(sort_reasoning_variants(Some(v)).join(" / "));
+        parts.push(sort_reasoning_variants(v).join(" / "));
     }
     parts.join(" · ")
 }

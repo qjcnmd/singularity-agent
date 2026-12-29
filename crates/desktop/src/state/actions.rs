@@ -106,7 +106,7 @@ impl AppStore {
             let message = self.take_submission(&session_id);
             bridge.submit_session(SessionTextParams { session_id, message });
         } else {
-            let Some(selection) = self.model_selection() else {
+            let Some(selection) = self.model_selection().cloned() else {
                 self.push_toast(SELECT_MODEL_FIRST);
                 return false;
             };

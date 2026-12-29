@@ -1,6 +1,7 @@
 use protocol::{BuiltinToolName, ContextGroup, SubagentField as Field, SubagentSettings};
 use rune::{Cursor, El, col, el, row};
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use crate::icons::{CHECK, lucide};
 use crate::state::AppStore;
@@ -76,25 +77,20 @@ fn model_section<S: 'static>(
     action: impl Fn(&mut S, SettingsAction) + Clone + 'static,
 ) -> El {
     use crate::model_icons::{find_model_icon, render_model_icon};
-    use crate::state::models::sort_reasoning_variants;
-    use crate::ui::model_picker::ModelPickerAction;
+    use crate::state::models::{model_choice, sort_reasoning_variants};
     let catalog = store.model_catalog();
     let parent = store.model_selection();
     let fixed = draft.model.is_some();
+    let previous = if fixed {
+        draft.reasoning_effort.as_ref()
+    } else {
+        parent.and_then(|p| p.reasoning.as_ref())
+    };
     let choose = |model: &protocol::ModelSelection| {
         let mut next = draft.clone();
-        let mut current = next.model.take().or_else(|| parent.clone());
-        if let Some(sel) = &mut current
-            && fixed
-        {
-            sel.reasoning = next.reasoning_effort.clone();
-        }
-        let pick = ModelPickerAction::SelectModel {
-            provider_id: model.provider.clone(),
-            model_id: model.model.clone(),
-        };
-        next.model = pick.selection(catalog, current);
-        next.reasoning_effort = next.model.as_mut().and_then(|m| m.reasoning.take());
+        let mut choice = model_choice(catalog, model.provider.clone(), model.model.clone(), previous);
+        next.reasoning_effort = choice.reasoning.take();
+        next.model = Some(choice);
         next
     };
     let mut next = draft.clone();
@@ -103,11 +99,7 @@ fn model_section<S: 'static>(
         next.reasoning_effort = None;
     } else if let Some(default) = models
         .iter()
-        .find(|m| {
-            parent
-                .as_ref()
-                .is_some_and(|p| p.provider == m.selection.provider && p.model == m.selection.model)
-        })
+        .find(|m| parent.is_some_and(|p| p.provider == m.selection.provider && p.model == m.selection.model))
         .or_else(|| models.first())
     {
         next = choose(&default.selection);
@@ -193,28 +185,19 @@ fn model_section<S: 'static>(
             .flex_wrap()
             .child(lbl("思考程度", 12.5, 400.0, 17.0, tokens.ink_soft))
             .child(el().grow(1.0));
-        let mut variants = sort_reasoning_variants(Some(&m.reasoning_variants));
-        if !variants.iter().any(|v| v == "default") {
-            variants.insert(0, "default".into());
+        let mut variants = sort_reasoning_variants(&m.reasoning_variants);
+        if !variants.contains(&"default") {
+            variants.insert(0, "default");
         }
         let current =
-            variants.iter().position(|v| v == draft.reasoning_effort.as_deref().unwrap_or("default"));
+            variants.iter().position(|v| *v == draft.reasoning_effort.as_deref().unwrap_or("default"));
         let labels = variants
             .iter()
             .enumerate()
-            .map(|(i, v)| {
-                (
-                    Some(i),
-                    if v == "default" {
-                        "模型默认"
-                    } else {
-                        v.as_str()
-                    },
-                )
-            })
+            .map(|(i, &v)| (Some(i), if v == "default" { "模型默认" } else { v }))
             .collect::<Vec<_>>();
         let draft = draft.clone();
-        let values = variants.clone();
+        let values: Rc<[_]> = variants.into_iter().map(str::to_owned).collect();
         line = line.child(segmented(&labels, current, tokens, move |s: &mut S, index| {
             let mut next = draft.clone();
             next.reasoning_effort = index.and_then(|i| values.get(i).cloned());

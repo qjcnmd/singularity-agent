@@ -277,31 +277,27 @@ impl AppStore {
         self.model_catalog()?.providers.iter().find(|p| p.provider_id == id)
     }
 
-    pub fn model_selection(&self) -> Option<ModelSelection> {
-        if self.backend.prefs.selected_session_id.is_some()
+    pub fn model_selection(&self) -> Option<&ModelSelection> {
+        if self.active_session_id().is_some()
             && let Some(session) = self.backend.sync.session.as_ref()
         {
-            return Some(
-                session
-                    .runtime
-                    .pending_selection
-                    .clone()
-                    .unwrap_or_else(|| session.runtime.selection.clone()),
-            );
+            return Some(session.runtime.pending_selection.as_ref().unwrap_or(&session.runtime.selection));
         }
         let catalog = self.model_catalog();
         if let Some(last) = self.backend.prefs.last_model_selection.as_ref()
-            && (catalog.is_none() || selected_model(catalog, Some(last)).is_some())
+            && catalog.is_none_or(|c| c.resolve_selection(last).is_some())
         {
-            return Some(last.clone());
+            return Some(last);
         }
-        catalog.and_then(|c| c.default_selection.clone())
+        catalog?.default_selection.as_ref()
+    }
+
+    pub(crate) fn selected_model(&self) -> Option<models::SelectedModel<'_>> {
+        selected_model(self.model_catalog(), self.model_selection())
     }
 
     pub fn model_available(&self) -> bool {
-        let catalog = self.model_catalog();
-        let selection = self.model_selection();
-        selected_model(catalog, selection.as_ref()).is_some()
+        self.selected_model().is_some()
     }
 
     pub fn is_dark(&self) -> bool {

@@ -19,7 +19,6 @@ pub mod sidebar;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use protocol::{ModelSelection, RedactedModelCatalog};
 use rune::{Cx, El, Pixels, Tx, col, el, row};
 use rune_kit::{Kit, math};
 
@@ -285,14 +284,6 @@ impl DesktopApp {
 
     pub fn tokens(&self) -> ThemeTokens {
         self.cached_theme().tokens.clone()
-    }
-
-    pub fn model_catalog(&self) -> Option<&RedactedModelCatalog> {
-        self.store.model_catalog()
-    }
-
-    pub fn current_selection(&self) -> Option<ModelSelection> {
-        self.store.model_selection()
     }
 
     pub fn close_lightbox(&mut self) {
@@ -584,12 +575,10 @@ pub fn root_view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
 
     if app.model_picker.is_visible() {
         let sky = app.store.backend.prefs.model_picker_style.resolve_sky(app.is_dark());
-        let catalog = app.model_catalog();
-        let sel = app.current_selection();
         let (opacity, dy, scale) = app.model_picker.popover_motion();
         let popover = model_picker_popover(
-            catalog,
-            sel.as_ref(),
+            app.store.model_catalog(),
+            app.store.model_selection(),
             sky,
             tokens,
             &app.model_picker,

@@ -1,8 +1,10 @@
+use std::rc::Rc;
+
 use protocol::{ModelSelection, RedactedModelCatalog};
 use rune::{Color, Cursor, El, Key, ScrollSpec, TextStyle, col, el, row, text};
 
 use crate::model_icons::{find_model_icon, render_model_icon};
-use crate::state::models::{selected_model, sort_reasoning_variants};
+use crate::state::models::{SelectedModel, selected_model};
 use crate::state::prefs::ModelPickerSky;
 use crate::theme::{RADIUS_MODAL, ThemeTokens, apply_shadows, color_mix_srgb, glass_card, shadow};
 
@@ -52,54 +54,7 @@ pub enum ModelPickerAction {
     OpenSettingsModels,
 }
 
-impl ModelPickerAction {
-    pub(super) fn selection(
-        self,
-        catalog: Option<&RedactedModelCatalog>,
-        current: Option<ModelSelection>,
-    ) -> Option<ModelSelection> {
-        match self {
-            Self::SelectModel { provider_id, model_id } => {
-                let effort = catalog
-                    .and_then(|c| c.providers.iter().find(|p| p.provider_id == provider_id))
-                    .and_then(|p| p.models.iter().find(|m| m.model_id == model_id))
-                    .and_then(|m| m.reasoning_variants.as_ref())
-                    .and_then(|vs| {
-                        let prev = current.and_then(|s| s.reasoning);
-                        prev.filter(|p| vs.contains(p))
-                            .or_else(|| vs.iter().find(|v| v.as_str() == "high").cloned())
-                            .or_else(|| vs.iter().find(|v| v.as_str() == "medium").cloned())
-                            .or_else(|| vs.first().cloned())
-                    });
-                let next = ModelSelection {
-                    provider: provider_id,
-                    model: model_id,
-                    reasoning: effort,
-                };
-                Some(next)
-            }
-            Self::SetEffort(effort) => {
-                let mut sel = current?;
-                sel.reasoning = Some(effort);
-                Some(sel)
-            }
-            Self::ToggleEffort => {
-                let mut sel = current?;
-                sel.reasoning = Some(match sel.reasoning.as_deref() {
-                    Some("off") => "on".to_owned(),
-                    _ => "off".to_owned(),
-                });
-                Some(sel)
-            }
-            Self::Close | Self::OpenSettingsModels => None,
-        }
-    }
-}
 #[derive(Clone, Debug, Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "flat independent UI/persisted flags; nesting adds indirection"
-)]
 pub struct ModelPickerUi {
     pub open: bool,
     popover_anim: PopoverAnim,
@@ -111,9 +66,7 @@ pub struct ModelPickerUi {
     hover_alpha: ScalarTween,
     chosen_y: ScalarTween,
     chosen_key: Option<(String, String)>,
-    chosen_initialized: bool,
-    check_anim_start: f64,
-    check_anim_active: bool,
+    check_anim_start: Option<f64>,
 }
 
 impl ModelPickerUi {
@@ -127,14 +80,12 @@ impl ModelPickerUi {
         }
         self.open = open;
         self.popover_anim.set_open(open, rm);
-        if open {
-            self.pending_scroll_selected = true;
-        } else {
-            self.pending_scroll_selected = false;
+        self.pending_scroll_selected = open;
+        if !open {
             self.hovered_model_index = None;
             self.hover_y.active = false;
             self.hover_alpha.snap(0.0);
-            self.chosen_initialized = false;
+            self.chosen_key = None;
             self.effort.cancel_drag(rm);
         }
     }
@@ -172,36 +123,34 @@ impl ModelPickerUi {
         }
     }
 
-    pub fn sync_chosen(
-        &mut self,
-        provider_id: Option<&str>,
-        model_id: Option<&str>,
-        row_y: Option<f32>,
-        rm: bool,
-    ) {
-        let next_key = match (provider_id, model_id) {
-            (Some(p), Some(m)) => Some((p.to_owned(), m.to_owned())),
-            _ => None,
-        };
-        let Some(target_y) = row_y else {
-            self.chosen_initialized = false;
+    pub(super) fn sync_chosen(&mut self, current: Option<&SelectedModel<'_>>, row_y: Option<f32>, rm: bool) {
+        let (Some(current), Some(y)) = (current, row_y) else {
             self.chosen_key = None;
             self.chosen_y.active = false;
             return;
         };
-        if !self.chosen_initialized || rm {
-            self.chosen_initialized = true;
-            self.chosen_key = next_key;
-            self.chosen_y.snap(target_y);
-            self.check_anim_active = false;
-        } else if self.chosen_key != next_key {
-            self.chosen_key = next_key;
-            self.chosen_y.animate_to(target_y, self.time_sec, DUR_CHOSEN_MOVE, false);
-            self.check_anim_start = self.time_sec;
-            self.check_anim_active = true;
+        let provider = &current.provider.provider_id;
+        let model = &current.model.model_id;
+        let changed = self.chosen_key.as_ref().is_none_or(|(p, m)| p != provider || m != model);
+        if self.chosen_key.is_none() || rm {
+            self.chosen_y.snap(y);
+            self.check_anim_start = None;
+        } else if changed {
+            self.chosen_y.animate_to(y, self.time_sec, DUR_CHOSEN_MOVE, false);
+            self.check_anim_start = Some(self.time_sec);
         } else if !self.chosen_y.active {
-            self.chosen_y.snap(target_y);
+            self.chosen_y.snap(y);
         }
+        if changed {
+            self.chosen_key = Some((provider.clone(), model.clone()));
+        }
+    }
+
+    pub(super) fn sync_effort(&mut self, current: &SelectedModel<'_>, instant: bool, rm: bool) -> bool {
+        let (variants, index) = current.effort_options();
+        self.effort.sync_target(variants.len(), index, instant || rm);
+        self.effort.sync_label(current.effort, rm);
+        self.effort.is_max(variants.len(), index)
     }
 
     pub fn tick(&mut self, dt_sec: f64, sky: ModelPickerSky, is_max_effort: bool, rm: bool) -> bool {
@@ -216,7 +165,7 @@ impl ModelPickerUi {
             self.hover_y.snap(self.hover_y.target);
             self.hover_alpha.snap(self.hover_alpha.target);
             self.chosen_y.snap(self.chosen_y.target);
-            self.check_anim_active = false;
+            self.check_anim_start = None;
             return false;
         }
 
@@ -228,11 +177,11 @@ impl ModelPickerUi {
         let hm = self.hover_y.advance(self.time_sec, ease_hover_move);
         let ha = self.hover_alpha.advance(self.time_sec, |p| p);
         let cm = self.chosen_y.advance(self.time_sec, ease_chosen_move);
-        if self.check_anim_active && self.time_sec - self.check_anim_start >= DUR_CHECK_DRAW {
-            self.check_anim_active = false;
+        if self.check_anim_start.is_some_and(|start| self.time_sec - start >= DUR_CHECK_DRAW) {
+            self.check_anim_start = None;
         }
         let effort_active = self.effort.tick(dt, self.open, sky, is_max_effort, false);
-        pop_active || hm || ha || cm || self.check_anim_active || effort_active
+        pop_active || hm || ha || cm || self.check_anim_start.is_some() || effort_active
     }
 }
 
@@ -244,39 +193,31 @@ fn ease_chosen_move(p: f64) -> f64 {
     ease_cubic_bezier_y(0.18, 0.98, 0.30, 1.07, p)
 }
 
-struct FlatModelRow<'a> {
-    provider_id: &'a str,
-    model_id: &'a str,
-    y: f32,
+#[derive(Default)]
+struct ModelRows {
+    next_index: usize,
+    height: f32,
 }
 
-fn flatten_model_rows(catalog: Option<&RedactedModelCatalog>) -> (Vec<FlatModelRow<'_>>, f32) {
-    let mut rows = Vec::new();
-    let Some(providers) = catalog.map(|c| c.providers.as_slice()) else {
-        return (rows, 0.0);
-    };
-    let multiple = providers.len() > 1;
-    let mut y = 0.0;
-    for (gi, provider) in providers.iter().enumerate() {
-        if gi > 0 {
-            y += GROUP_DIVIDER_GAP;
+impl ModelRows {
+    fn start_group(&mut self, group: usize, multiple: bool) {
+        if group > 0 {
+            self.height += GROUP_DIVIDER_GAP;
         }
         if multiple {
-            y += GROUP_TITLE_HEIGHT;
-        }
-        for (mi, model) in provider.models.iter().enumerate() {
-            if mi > 0 {
-                y += ROW_GAP;
-            }
-            rows.push(FlatModelRow {
-                provider_id: &provider.provider_id,
-                model_id: &model.model_id,
-                y,
-            });
-            y += ROW_HEIGHT;
+            self.height += GROUP_TITLE_HEIGHT;
         }
     }
-    (rows, y)
+
+    fn next_row(&mut self, in_group: usize) -> (usize, f32) {
+        if in_group > 0 {
+            self.height += ROW_GAP;
+        }
+        let row = (self.next_index, self.height);
+        self.next_index += 1;
+        self.height += ROW_HEIGHT;
+        row
+    }
 }
 
 fn chosen_pill_el(sky: ModelPickerSky, dark: bool, y: f32) -> El {
@@ -360,23 +301,8 @@ pub fn model_picker_popover<S: 'static>(
     let providers = catalog.map_or(&[][..], |c| c.providers.as_slice());
     let multiple_providers = providers.len() > 1;
     let current = selected_model(catalog, selection);
-    let variants =
-        sort_reasoning_variants(current.as_ref().and_then(|c| c.model.reasoning_variants.as_deref()));
-    let resolved_index = current
-        .as_ref()
-        .and_then(|c| c.effort)
-        .and_then(|e| variants.iter().position(|v| v == e))
-        .unwrap_or(0);
-
-    let (flat_rows, content_height) = flatten_model_rows(catalog);
-    let chosen_y = current.as_ref().and_then(|c| {
-        flat_rows
-            .iter()
-            .find(|r| r.provider_id == c.provider.provider_id && r.model_id == c.model.model_id)
-            .map(|r| r.y)
-    });
-    let check_progress = if ui.check_anim_active {
-        let p = ((ui.time_sec - ui.check_anim_start) / DUR_CHECK_DRAW).clamp(0.0, 1.0) as f32;
+    let check_progress = if let Some(start) = ui.check_anim_start {
+        let p = ((ui.time_sec - start) / DUR_CHECK_DRAW).clamp(0.0, 1.0) as f32;
         1.0 - (1.0 - p).powi(3)
     } else {
         1.0
@@ -405,32 +331,14 @@ pub fn model_picker_popover<S: 'static>(
                     .child(text("模型设置").font(TextStyle::new(12.0, 500.0)).color(tokens.accent_ink)),
             )
     } else {
-        let mut stack = el().key("sg-groups-stack").w_full().h(content_height);
-        if ui.hover_alpha.value > 0.005 {
-            stack = stack.child(
-                el().key("sg-hover-pill")
-                    .pin(Some(PILL_INSET_X), Some(ui.hover_y.value), Some(PILL_INSET_X), None)
-                    .h(ROW_HEIGHT)
-                    .radius(PILL_RADIUS)
-                    .fill(tokens.glass_hover)
-                    .opacity(ui.hover_alpha.value),
-            );
-        }
-        if let Some(fallback_y) = chosen_y {
-            let draw_y = if ui.chosen_initialized {
-                ui.chosen_y.value
-            } else {
-                fallback_y
-            };
-            stack = stack.child(chosen_pill_el(sky, tokens.dark, draw_y));
-        }
-
         let any_icon = providers
             .iter()
             .any(|p| p.models.iter().any(|m| m.icon.as_deref().and_then(find_model_icon).is_some()));
         let mut rows_col = col().w_full();
-        let mut flat_idx = 0usize;
+        let mut rows = ModelRows::default();
+        let mut chosen_y = None;
         for (gi, provider) in providers.iter().enumerate() {
+            rows.start_group(gi, multiple_providers);
             if gi > 0 {
                 rows_col = rows_col.child(el().w_full().mt(7.0).h(GROUP_DIVIDER_GAP - 7.0).border_sides(
                     [1.0, 0.0, 0.0, 0.0],
@@ -452,11 +360,8 @@ pub fn model_picker_popover<S: 'static>(
                 if mi > 0 {
                     rows_col = rows_col.child(el().h(ROW_GAP));
                 }
-                let is_selected = current.as_ref().is_some_and(|c| {
-                    c.provider.provider_id == provider.provider_id && c.model.model_id == model.model_id
-                });
-                let row_y = flat_rows[flat_idx].y;
-                let row_idx = flat_idx;
+                let is_selected = current.as_ref().is_some_and(|c| c.matches(provider, model));
+                let (row_idx, row_y) = rows.next_row(mi);
                 let (pid, mid) = (provider.provider_id.clone(), model.model_id.clone());
                 let (ui_hover, act_select) = (ui_mut.clone(), on_action.clone());
 
@@ -511,6 +416,7 @@ pub fn model_picker_popover<S: 'static>(
                     .child(el().grow(1.0));
 
                 if is_selected {
+                    chosen_y.get_or_insert(row_y);
                     option = option.child(el().size(14.0, 14.0).shape(super::motion::draw_check_shape(
                         check_progress,
                         14.0,
@@ -519,9 +425,28 @@ pub fn model_picker_popover<S: 'static>(
                     )));
                 }
                 rows_col = rows_col.child(option);
-                flat_idx += 1;
             }
         }
+        let mut stack = el().key("sg-groups-stack").w_full().h(rows.height);
+        if ui.hover_alpha.value > 0.005 {
+            stack = stack.child(
+                el().key("sg-hover-pill")
+                    .pin(Some(PILL_INSET_X), Some(ui.hover_y.value), Some(PILL_INSET_X), None)
+                    .h(ROW_HEIGHT)
+                    .radius(PILL_RADIUS)
+                    .fill(tokens.glass_hover)
+                    .opacity(ui.hover_alpha.value),
+            );
+        }
+        if let Some(fallback_y) = chosen_y {
+            let draw_y = if ui.chosen_key.is_some() {
+                ui.chosen_y.value
+            } else {
+                fallback_y
+            };
+            stack = stack.child(chosen_pill_el(sky, tokens.dark, draw_y));
+        }
+
         let mut viewport = col()
             .key(LIST_KEY)
             .role("listbox")
@@ -529,7 +454,7 @@ pub fn model_picker_popover<S: 'static>(
             .no_focus_follows()
             .w_full()
             .max_h(LIST_MAX_HEIGHT);
-        if content_height > LIST_MAX_HEIGHT {
+        if rows.height > LIST_MAX_HEIGHT {
             viewport = viewport
                 .scroll(ScrollSpec { stick_bottom: false })
                 .scroll_mouse_drag(true)
@@ -541,17 +466,16 @@ pub fn model_picker_popover<S: 'static>(
     let mut menu = col().key("sg-menu").w_full();
     menu = menu.child(col().w_full().pt(LIST_PAD_TOP).px(LIST_PAD_X).pb(LIST_PAD_BOTTOM).child(list_body));
 
-    if current.is_some() {
+    if let Some(current) = current {
+        let (variants, resolved_index) = current.effort_options();
         let ui_effort = ui_mut.clone();
-        let on_commit_variants = variants.clone();
+        let on_commit_variants: Rc<[_]> = variants.iter().map(|&v| v.to_owned()).collect();
         let (act_effort, act_toggle) = (on_action.clone(), on_action.clone());
-        let is_toggle =
-            variants.len() == 2 && variants.iter().any(|v| v == "off") && variants.iter().any(|v| v == "on");
+        let is_toggle = variants.len() == 2 && variants.contains(&"off") && variants.contains(&"on");
 
         let slider_el = effort_slider(
             &variants,
             resolved_index,
-            variants.len() <= 1,
             sky,
             tokens,
             &ui.effort,
@@ -621,12 +545,19 @@ pub fn model_picker_popover<S: 'static>(
 
 pub(super) fn selected_model_row(
     catalog: Option<&RedactedModelCatalog>,
-    selection: Option<&ModelSelection>,
+    current: Option<&SelectedModel<'_>>,
 ) -> Option<(usize, f32)> {
-    let current = selected_model(catalog, selection)?;
-    let (rows, _) = flatten_model_rows(catalog);
-    rows.into_iter()
-        .enumerate()
-        .find(|(_, r)| r.provider_id == current.provider.provider_id && r.model_id == current.model.model_id)
-        .map(|(index, row)| (index, row.y))
+    let current = current?;
+    let providers = &catalog?.providers;
+    let mut rows = ModelRows::default();
+    for (gi, provider) in providers.iter().enumerate() {
+        rows.start_group(gi, providers.len() > 1);
+        for (mi, model) in provider.models.iter().enumerate() {
+            let row = rows.next_row(mi);
+            if current.matches(provider, model) {
+                return Some(row);
+            }
+        }
+    }
+    None
 }

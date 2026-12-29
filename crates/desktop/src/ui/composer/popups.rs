@@ -8,7 +8,6 @@ use crate::model_icons::{find_model_icon, render_model_icon};
 use crate::state::AppStore;
 use crate::state::annotations::DraftAnnotation;
 use crate::state::drafts::{DraftImage, InputTrigger, InputTriggerKind, filter_skill_candidates};
-use crate::state::models::selected_model;
 use crate::state::workspace::{path_base_name, split_path_name_dir, workspace_key};
 use crate::theme::{FONT_SIZE_META, RADIUS_PANEL, RADIUS_PILL, ThemeTokens, apply_shadows};
 use crate::ui::primitives::{file_chip, inline_error_retry_row, lbl};
@@ -457,9 +456,7 @@ pub(super) fn composer_toolbar<S: 'static>(
             1.9,
         ));
 
-    let catalog = store.model_catalog();
-    let sel = store.model_selection();
-    let choice = selected_model(catalog, sel.as_ref());
+    let choice = store.selected_model();
     let model_lbl = choice.as_ref().map_or("选择模型", |c| c.model.model_id.as_str());
     let trig_off = store.active_workspace().is_none();
     let trig_active = !trig_off && (model_picker_open || ui.model_trigger_hovered);

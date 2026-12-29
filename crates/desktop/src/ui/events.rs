@@ -196,34 +196,18 @@ pub fn poll(app: &mut DesktopApp, clock_sec: f64, tx: &mut Tx) -> bool {
 
     let mut animating = false;
     if app.model_picker.is_visible() {
-        let sel = app.store.model_selection();
         let sky = app.store.backend.prefs.model_picker_style.resolve_sky(app.is_dark());
         let picker = &mut app.model_picker;
-        let catalog = app.store.model_catalog();
-        let cur = crate::state::models::selected_model(catalog, sel.as_ref());
-        let selected_row = model_picker::selected_model_row(catalog, sel.as_ref());
+        let current = app.store.selected_model();
+        let selected_row = model_picker::selected_model_row(app.store.model_catalog(), current.as_ref());
         if picker.open && std::mem::take(&mut picker.pending_scroll_selected) {
             let index = selected_row.map_or(0, |(index, _)| index);
             let key = format!("sg-option-{index}");
             tx.focus_when_shown_in(model_picker::LIST_KEY, &key, false);
             tx.scroll_center_in_instant(model_picker::LIST_KEY, key);
         }
-        let is_max = cur.as_ref().is_some_and(|c| {
-            let variants =
-                crate::state::models::sort_reasoning_variants(c.model.reasoning_variants.as_deref());
-            let selected_idx = c.effort.and_then(|e| variants.iter().position(|v| v == e)).unwrap_or(0);
-            if picker.open {
-                picker.effort.sync_target(variants.len(), selected_idx, rm);
-                picker.effort.sync_label(c.effort, rm);
-            }
-            picker.effort.is_max(variants.len(), selected_idx)
-        });
-        picker.sync_chosen(
-            cur.as_ref().map(|c| c.provider.provider_id.as_str()),
-            cur.as_ref().map(|c| c.model.model_id.as_str()),
-            selected_row.map(|(_, y)| y),
-            rm,
-        );
+        let is_max = picker.open && current.as_ref().is_some_and(|c| picker.sync_effort(c, false, rm));
+        picker.sync_chosen(current.as_ref(), selected_row.map(|(_, y)| y), rm);
         animating |= picker.tick(dt, sky, is_max, rm);
     }
 
