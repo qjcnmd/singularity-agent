@@ -537,7 +537,13 @@ async fn history_projector_tracks_successful_todo_results_only() {
         ("repeat", expected, false),
         ("clear", Vec::new(), true),
     ] {
-        actor.apply_committed_entry(&todo_call(id, json!({ "todos": items })), None);
+        let args = json!({ "todos": items });
+        let args = if id == "create" {
+            args.to_string().into()
+        } else {
+            args
+        };
+        actor.apply_committed_entry(&todo_call(id, args), None);
         assert!(stream_rx.try_recv().is_err());
         let entry = todo_result(id, false);
         let SessionEntry::Message { message, .. } = &entry else {

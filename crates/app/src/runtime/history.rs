@@ -203,26 +203,22 @@ impl HistoryProjector {
                             "tool result {id} refers to missing tool call {tool_call_id}"
                         ))
                     })?;
-                    let HistoryItem::Tool { result, status, name, args, todos, .. } =
-                        &mut turn.items[position]
-                    else {
+                    let HistoryItem::Tool { result, status, todos, .. } = &mut turn.items[position] else {
                         unreachable!("tool positions contain calls");
                     };
                     let displayed = agent::message::public_tool_result(message, display.as_ref())
                         .expect("matched a tool result message");
-                    let succeeded = !displayed.is_error;
                     *status = if displayed.is_error {
                         ToolStatus::Failed
                     } else {
                         ToolStatus::Completed
                     };
-                    if succeeded
-                        && protocol::BuiltinToolName::from_name(name) == Some(protocol::BuiltinToolName::Todo)
-                        && let Some(parsed) = TodoItem::parse_list(args)
+                    if !displayed.is_error
+                        && let Some(parsed) = todos
+                        && self.todos != *parsed
                     {
-                        *todos = Some(parsed.clone());
-                        todos_changed = self.todos != parsed;
-                        self.todos = parsed;
+                        self.todos.clone_from(parsed);
+                        todos_changed = true;
                     }
                     *result = Some(displayed);
                 }

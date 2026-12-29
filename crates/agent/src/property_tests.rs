@@ -7,9 +7,7 @@ use proptest::prelude::*;
 use protocol::ModelSelection;
 use serde_json::json;
 
-use crate::session::compaction::{
-    activated_skills_snapshot, plan_compaction_step, select_compactable_split, unfinished_todo_snapshot,
-};
+use crate::session::compaction::{compaction_snapshots, plan_compaction_step, select_compactable_split};
 use crate::session::context::{
     ActiveTranscript, cleared_tool_result_ids, frame_compacted_summary, input_tokens, message_token_estimate,
     project_messages,
@@ -566,6 +564,7 @@ proptest! {
     fn compaction_snapshots_survive_interleaved_records_and_ignore_plain_skill_text(
         noise_todo in prop::collection::vec(0u8..4, 0..=4),
         noise_skill in prop::collection::vec(0u8..4, 0..=4),
+        encoded in any::<bool>(),
         skills in prop::collection::vec("[a-z]{3,8}", 1..=3),
         quoted in "[a-z]{3,8}",
     ) {
@@ -607,6 +606,7 @@ proptest! {
             }
         };
 
+        let arguments = |value: serde_json::Value| if encoded { value.to_string().into() } else { value };
         let quoted_name = format!("quoted_{quoted}");
         mgr.append_message_with_id(
             "u_plain",
@@ -638,10 +638,10 @@ proptest! {
                 content: vec![ContentBlock::ToolCall(ModelToolCall {
                     tool_call_id: "tc_todo".into(),
                     tool_name: "todo".into(),
-                    arguments: json!({ "todos": [
+                    arguments: arguments(json!({ "todos": [
                         { "content": "finished step", "status": "completed" },
                         { "content": "pending step", "status": "in_progress" }
-                    ] }),
+                    ] })),
                     metadata: None,
                 })],
                 provider_metadata: None,
@@ -670,7 +670,7 @@ proptest! {
                 ContentBlock::ToolCall(ModelToolCall {
                     tool_call_id: format!("tc_sk_{i}"),
                     tool_name: "skill".into(),
-                    arguments: json!({ "name": name }),
+                    arguments: arguments(json!({ "name": name })),
                     metadata: None,
                 })
             })
@@ -704,13 +704,12 @@ proptest! {
 
         let active = ActiveTranscript::from_session(mgr.data());
         let split_idx = active.entries().len() - 1;
-        let todo_snap = unfinished_todo_snapshot(mgr.data(), &active, split_idx);
+        let (todo_snap, skills_snap) = compaction_snapshots(mgr.data(), &active.entries()[split_idx..]);
         prop_assert!(
             todo_snap.as_deref().is_some_and(|s| s.contains("- [in_progress] pending step")),
             "todo snapshot lost across interleaved records: {todo_snap:?}"
         );
-        let skills_snap = activated_skills_snapshot(mgr.data(), &active, split_idx)
-            .expect("activated skills snapshot");
+        let skills_snap = skills_snap.expect("activated skills snapshot");
         let quoted_token = format!("`{quoted_name}`");
         prop_assert!(skills_snap.contains("`mounted_skill`"));
         prop_assert!(!skills_snap.contains(&quoted_token));

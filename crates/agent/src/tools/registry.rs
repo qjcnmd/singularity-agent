@@ -501,11 +501,7 @@ pub(crate) fn error_result(message: impl Into<String>) -> ToolExecution {
 }
 
 pub(crate) fn deserialize_args_or_error<T: DeserializeOwned>(args: &Value) -> Result<T, ToolExecution> {
-    let parsed = args
-        .as_str()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .filter(Value::is_object);
-    T::deserialize(parsed.as_ref().unwrap_or(args))
+    T::deserialize(crate::shared::tool_arguments(args).as_ref())
         .map_err(|error| error_result(format!("invalid tool arguments: {error}")))
 }
 

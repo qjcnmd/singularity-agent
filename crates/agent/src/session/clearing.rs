@@ -166,7 +166,8 @@ fn cleared_tool_placeholder(
         };
     };
     let size = format_cleared_size(text_bytes);
-    let arg_str = |key: &str| call.arguments.get(key).and_then(serde_json::Value::as_str);
+    let args = crate::shared::tool_arguments(&call.arguments);
+    let arg_str = |key: &str| args.get(key).and_then(serde_json::Value::as_str);
     let mut body = match BuiltinToolName::from_name(&call.tool_name) {
         Some(BuiltinToolName::Read) => {
             let path = arg_str("path").unwrap_or("file");

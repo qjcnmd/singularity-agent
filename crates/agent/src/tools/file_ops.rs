@@ -92,8 +92,8 @@ impl FileReadTracker {
                     ) {
                         continue;
                     }
-                    let Some(raw_path) = call
-                        .arguments
+                    let args = crate::shared::tool_arguments(&call.arguments);
+                    let Some(raw_path) = args
                         .get("path")
                         .and_then(serde_json::Value::as_str)
                         .map(str::trim)

@@ -1,7 +1,10 @@
+use std::borrow::Cow;
+
 use model::ModelConfigurationSnapshot;
 use protocol::BuiltinToolName;
 pub(crate) use protocol::{TodoItem, TodoStatus};
 use serde::Deserialize;
+use serde_json::Value;
 
 pub(crate) const FULL_OUTPUT_PREFIX: &str = "Full output: ";
 
@@ -10,6 +13,17 @@ const MIN_COMPACTION_OUTPUT_CEIL: u64 = 8192;
 const OUTPUT_BUDGET_SAFETY_FLOOR: u64 = 512;
 const OUTPUT_BUDGET_SAFETY_CEIL: u64 = 4096;
 const MIN_OUTPUT_BUDGET_TOKENS: u64 = 16;
+
+// Some providers wrap the argument object in a JSON string. Keep the original for wire replay.
+pub(crate) fn tool_arguments(args: &Value) -> Cow<'_, Value> {
+    if let Value::String(raw) = args
+        && let Ok(object @ Value::Object(_)) = serde_json::from_str(raw)
+    {
+        Cow::Owned(object)
+    } else {
+        Cow::Borrowed(args)
+    }
+}
 
 pub(crate) fn is_clearable_tool(name: &str) -> bool {
     match BuiltinToolName::from_name(name) {

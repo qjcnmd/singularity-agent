@@ -90,7 +90,7 @@ pub(crate) fn tool_item(
     status: protocol::ToolStatus,
 ) -> protocol::HistoryItem {
     let todos = (protocol::BuiltinToolName::from_name(&name) == Some(protocol::BuiltinToolName::Todo))
-        .then(|| protocol::TodoItem::parse_list(&args))
+        .then(|| protocol::TodoItem::parse_list(&crate::shared::tool_arguments(&args)))
         .flatten();
     protocol::HistoryItem::Tool {
         id,

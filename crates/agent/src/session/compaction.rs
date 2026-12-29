@@ -14,7 +14,9 @@ use super::context::{
 use super::format::SessionEntry;
 use super::ledger::BackgroundTask;
 use super::manager::SessionData;
-use crate::shared::{TodoArgs, TodoStatus, input_safety_margin, min_compaction_output_tokens};
+use crate::shared::{
+    TodoArgs, TodoStatus, input_safety_margin, min_compaction_output_tokens, tool_arguments,
+};
 use protocol::BuiltinToolName;
 
 pub(crate) fn retention_budget_tokens(model: ModelConfigurationSnapshot) -> u64 {
@@ -132,16 +134,10 @@ fn latest_successful_todo<'a>(
             }
             PairedEntry::ToolBatch { assistant_message, results, .. } => (assistant_message, results),
         };
-        if !assistant_message
-            .tool_calls()
-            .any(|call| BuiltinToolName::from_name(&call.tool_name) == Some(BuiltinToolName::Todo))
-        {
-            continue;
-        }
         for call in assistant_message.tool_calls() {
             if BuiltinToolName::from_name(&call.tool_name) == Some(BuiltinToolName::Todo)
                 && results.iter().any(|r| !r.is_error && r.tool_call_id == call.tool_call_id)
-                && let Ok(args) = TodoArgs::deserialize(&call.arguments)
+                && let Ok(args) = TodoArgs::deserialize(tool_arguments(&call.arguments).as_ref())
             {
                 latest = Some(args);
                 interrupted = false;
@@ -151,24 +147,25 @@ fn latest_successful_todo<'a>(
     latest.map(|todo| (todo, interrupted))
 }
 
-fn kept_pos_in_session(data: &SessionData, active: &[&SessionEntry], split_idx: usize) -> usize {
-    active
-        .get(split_idx)
-        .and_then(|entry| data.entries().iter().rposition(|e| e.id() == entry.id()))
-        .unwrap_or(data.entries().len())
+pub(crate) fn compaction_snapshots(
+    data: &SessionData,
+    kept: &[&SessionEntry],
+) -> (Option<String>, Option<String>) {
+    let first_kept = kept[0].id();
+    let boundary = data
+        .entries()
+        .iter()
+        .rposition(|entry| entry.id() == first_kept)
+        .expect("retained transcript entries belong to this session");
+    let dropped = &data.entries()[..boundary];
+    (unfinished_todo_snapshot(dropped, kept), activated_skills_snapshot(dropped, kept))
 }
 
-pub(crate) fn unfinished_todo_snapshot(
-    data: &SessionData,
-    transcript: &ActiveTranscript<'_>,
-    split_idx: usize,
-) -> Option<String> {
-    let active = transcript.entries();
-    if latest_successful_todo(active[split_idx..].iter().copied()).is_some() {
+fn unfinished_todo_snapshot(dropped: &[SessionEntry], kept: &[&SessionEntry]) -> Option<String> {
+    if latest_successful_todo(kept.iter().copied()).is_some() {
         return None;
     }
-    let kept_pos = kept_pos_in_session(data, active, split_idx);
-    let (todo, interrupted) = latest_successful_todo(transcript_entries(&data.entries()[..kept_pos], 0))?;
+    let (todo, interrupted) = latest_successful_todo(transcript_entries(dropped, 0))?;
     if !todo.todos.iter().any(|item| item.status != TodoStatus::Completed) {
         return None;
     }
@@ -188,16 +185,10 @@ pub(crate) fn unfinished_todo_snapshot(
     Some(section)
 }
 
-pub(crate) fn activated_skills_snapshot(
-    data: &SessionData,
-    transcript: &ActiveTranscript<'_>,
-    split_idx: usize,
-) -> Option<String> {
-    let active = transcript.entries();
-    let kept = collect_activated_skills(active[split_idx..].iter().copied());
+fn activated_skills_snapshot(dropped: &[SessionEntry], kept: &[&SessionEntry]) -> Option<String> {
+    let kept = collect_activated_skills(kept.iter().copied());
     let kept_set: HashSet<&str> = kept.iter().map(|(name, _)| name.as_str()).collect();
-    let kept_pos = kept_pos_in_session(data, active, split_idx);
-    let dropped: Vec<(String, Option<String>)> = collect_activated_skills(data.entries()[..kept_pos].iter())
+    let dropped: Vec<_> = collect_activated_skills(dropped)
         .into_iter()
         .filter(|(name, _)| !kept_set.contains(name.as_str()))
         .collect();
@@ -261,7 +252,9 @@ fn collect_activated_skills<'a>(
                     else {
                         continue;
                     };
-                    if let Some(name) = call.arguments.get("name").and_then(serde_json::Value::as_str) {
+                    if let Some(name) =
+                        tool_arguments(&call.arguments).get("name").and_then(serde_json::Value::as_str)
+                    {
                         let path = result
                             .message
                             .content()
@@ -354,8 +347,7 @@ pub(crate) fn plan_compaction_step(
             return Err(NO_HEADROOM);
         }
     }
-    let todo_snapshot = unfinished_todo_snapshot(data, &transcript, split_idx);
-    let skills_snapshot = activated_skills_snapshot(data, &transcript, split_idx);
+    let (todo_snapshot, skills_snapshot) = compaction_snapshots(data, &transcript.entries()[split_idx..]);
     Ok(Some(PlannedCompactionStep {
         session_id: data.session_id().to_owned(),
         messages,
