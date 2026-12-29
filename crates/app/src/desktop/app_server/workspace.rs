@@ -166,12 +166,7 @@ impl AppServer {
         cwd: String,
         path: String,
     ) -> Result<protocol::TextDocument, RpcError> {
-        blocking(move || {
-            let resolved =
-                crate::desktop::file_view::resolve_safe_path(&cwd, &path).map_err(RpcError::new)?;
-            crate::desktop::file_view::read_text_file(&resolved)
-        })
-        .await
+        blocking(move || crate::desktop::file_view::read_text_file(&cwd, &path)).await
     }
 }
 
