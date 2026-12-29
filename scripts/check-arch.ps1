@@ -85,7 +85,7 @@ function Remove-RustCommentsAndStrings([string]$Text) {
 
 function Invoke-RustInlineTestGuardCheck {
     $issues = [System.Collections.Generic.List[string]]::new()
-    $rsFiles = @(Get-ChildItem -Path (Join-Path $repoRoot 'crates') -Filter '*.rs' -Recurse -File | ForEach-Object {
+    $rsFiles = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'crates') -Filter '*.rs' -Recurse -File | ForEach-Object {
         $rel = Get-RepoRelativePath $repoRoot $_.FullName
         if ($rel -match '^crates/[^/]+/src/.+\.rs$' -and -not (Test-RustModuleTestFile $rel)) {
             [pscustomobject]@{ Rel = $rel; FullName = $_.FullName }
