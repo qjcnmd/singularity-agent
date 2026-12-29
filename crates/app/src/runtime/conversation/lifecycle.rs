@@ -188,24 +188,18 @@ impl SessionActor {
                     .map(agent::session::SavedImage::to_input_image)
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(ConversationError::Message)?;
+                let cwd = std::path::Path::new(&resources.cwd);
                 let input = UserInput::from_uploads_with_retained(
                     message.text,
                     retained_images,
                     message.images,
                     message.files,
                     message.annotations,
-                    std::path::Path::new(&resources.cwd),
+                    cwd,
                     &resources.config.instruction_home,
                 )
                 .map_err(ConversationError::Message)?;
-                let disabled = &resources.config.disabled_modules;
-                app_core::load_agent_instructions_selected(
-                    std::path::Path::new(&resources.cwd),
-                    &resources.config.instruction_home,
-                    !disabled.iter().any(|id| id == "global-instructions"),
-                    !disabled.iter().any(|id| id == "project-instructions"),
-                )
-                .map_err(ConversationError::Message)?;
+                resources.config.load_instructions(cwd).map_err(ConversationError::Message)?;
                 let branch =
                     resources.handles.session.with_sync(|writer| -> Result<_, ConversationError> {
                         operation.started_at = Some(writer.rewind_before_message(
