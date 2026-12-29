@@ -28,7 +28,6 @@ fn fetch_settings_section(app: &mut DesktopApp, section: SettingsSection) {
         (SettingsSection::Subagents, Some(bridge)) => app.store.sync_subagent_settings(bridge, None),
         (SettingsSection::Models, Some(bridge)) => bridge.read_models(),
         (SettingsSection::Mcp, Some(bridge)) => {
-            app.settings.mcp_list_error = None;
             bridge.mcp_list(app.store.active_workspace().map(str::to_owned));
         }
         (SettingsSection::Skills, _) => fetch_skills(app, false),
@@ -303,7 +302,10 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
                 bridge.mcp_reconnect(app.store.active_workspace().map(str::to_owned), id);
             }
         }
-        SettingsAction::RetryLoadMcp => fetch_settings_section(app, SettingsSection::Mcp),
+        SettingsAction::RetryLoadMcp => {
+            app.settings.mcp_list_error = None;
+            fetch_settings_section(app, SettingsSection::Mcp);
+        }
         SettingsAction::RefreshSkills => fetch_skills(app, true),
         SettingsAction::SelectSkill(skill) => {
             app.settings.skill_detail_enter.restart();
