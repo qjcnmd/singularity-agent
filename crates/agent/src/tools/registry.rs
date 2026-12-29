@@ -368,10 +368,8 @@ pub(crate) struct ToolRegistrySnapshot {
 impl ToolRegistrySnapshot {
     pub(crate) fn enable_static(&mut self, tool: BuiltinToolName) {
         let is_static = matches!(tool_policy(tool).group, BuiltinToolGroup::Static(_));
-        debug_assert!(is_static, "dynamic tool `{}` cannot be enabled via enable_static", tool.as_str());
-        if is_static {
-            self.enabled_static.insert(tool);
-        }
+        assert!(is_static, "dynamic tool `{}` cannot be enabled via enable_static", tool.as_str());
+        self.enabled_static.insert(tool);
     }
 
     pub(crate) fn set_skills(&mut self, catalog: Arc<SkillCatalog>) {
@@ -383,9 +381,7 @@ impl ToolRegistrySnapshot {
     }
 
     pub(crate) fn add_mcp_server(&mut self, server_id: String, tools: Vec<McpTool>) {
-        if !tools.is_empty() {
-            self.mcp_servers.insert(server_id, tools.into());
-        }
+        self.mcp_servers.insert(server_id, tools.into());
     }
 
     fn server_tools(&self, server: &str) -> Result<&Arc<[McpTool]>, ToolExecution> {
@@ -464,16 +460,16 @@ impl ToolRegistrySnapshot {
                 WorkerTool::Todo(deserialize_args_or_error::<todo::TodoArgs>(args)?.validate()?)
             }
             BuiltinToolName::Skill => {
-                let catalog = self.skills.as_ref().ok_or_else(unknown)?;
+                let catalog = self.skills.as_ref().expect("enabled skill tool has a catalog");
                 WorkerTool::Skill(deserialize_args_or_error(args)?, Arc::clone(catalog))
             }
             BuiltinToolName::WebSearch => {
-                let access = self.web.as_ref().ok_or_else(unknown)?;
+                let access = self.web.as_ref().expect("enabled web tools have credentials");
                 let args = deserialize_args_or_error::<web::WebSearchArgs>(args)?.validate()?;
                 WorkerTool::WebSearch(args, Arc::clone(access))
             }
             BuiltinToolName::WebFetch => {
-                let access = self.web.as_ref().ok_or_else(unknown)?;
+                let access = self.web.as_ref().expect("enabled web tools have credentials");
                 let args = deserialize_args_or_error::<web::WebFetchArgs>(args)?.validate()?;
                 WorkerTool::WebFetch(args, Arc::clone(access))
             }
