@@ -8,5 +8,5 @@ mod request_execution;
 pub mod session;
 mod shared;
 #[cfg(test)]
-mod test_support;
+mod tests;
 pub mod tools;

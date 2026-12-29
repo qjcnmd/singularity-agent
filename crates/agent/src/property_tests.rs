@@ -17,7 +17,7 @@ use crate::session::{
     RequestObservation, RequestPurpose, SessionEntry, SessionManager, SessionMetadata, SessionStore,
 };
 use crate::shared::{min_compaction_output_tokens, output_budget_tokens};
-use crate::test_support::{new_test_session, unicode_seed_strategy};
+use crate::tests::{new_test_session, unicode_seed_strategy};
 
 fn unicode_text_strategy(max_repeats: usize) -> impl Strategy<Value = String> {
     (unicode_seed_strategy(1, 48), 1usize..=max_repeats).prop_map(|(seed, times)| seed.repeat(times))

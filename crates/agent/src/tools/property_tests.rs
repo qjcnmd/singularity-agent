@@ -13,7 +13,7 @@ use super::{
     ToolRegistrySnapshot, WEB_MAX_BYTES, WEB_MAX_LINES, WorkerTool, bash, edit, edit_execute,
     format_head_bounded, glob, grep, mcp, read, write,
 };
-use crate::test_support::{TempDir, unicode_seed_strategy};
+use crate::tests::{TempDir, unicode_seed_strategy};
 
 fn test_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();

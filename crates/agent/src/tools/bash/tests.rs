@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use super::spec::RunCommand;
 use super::{BashCommand, BashTaskUpdate, BashTasks};
 use crate::session::{BackgroundTask, CommandOutputSnapshot, SessionWriter};
-use crate::test_support::{TempDir, new_test_session};
+use crate::tests::{TempDir, new_test_session};
 use crate::tools::OutputBudget;
 
 #[tokio::test]

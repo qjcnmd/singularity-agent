@@ -7,7 +7,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::session::SessionWriter;
-use crate::test_support::{TempDir, new_test_session};
+use crate::tests::{TempDir, new_test_session};
 use crate::tools::{
     BashTasks, DispatchedTool, FileReadTracker, ToolContext, ToolRegistrySnapshot, WorkerTool,
 };

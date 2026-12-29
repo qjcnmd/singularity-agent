@@ -9,7 +9,7 @@ use super::{
     BashStatus, CompactionEntry, LedgerRecord, MessageDisplay, RewindMessage, SessionEntry, SessionError,
     SessionStore, clearing, compaction, context,
 };
-use crate::test_support::TempDir;
+use crate::tests::TempDir;
 
 fn open_test_session(tag: &str) -> (TempDir, SessionStore, String, super::SessionManager) {
     let tmp = TempDir::new(tag);

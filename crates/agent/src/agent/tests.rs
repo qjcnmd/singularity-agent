@@ -15,7 +15,7 @@ use super::{
     AgentConfig, AgentError, AgentEvent, PrefixCache, RequestContext, SessionHandles, SteeringInboxHandle,
 };
 use crate::session::{SessionStore, SessionWriter};
-use crate::test_support::TempDir;
+use crate::tests::TempDir;
 use crate::tools::ToolConcurrency;
 
 #[test]

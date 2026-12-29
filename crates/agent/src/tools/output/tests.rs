@@ -1,5 +1,5 @@
 use super::{COMMAND_MAX_BYTES, COMMAND_MODEL_MAX_BYTES, CaptureState, WEB_MAX_BYTES};
-use crate::test_support::TempDir;
+use crate::tests::TempDir;
 
 #[test]
 fn capture_state_short_header_oversized_line_preserves_head_tail_and_spill() {
