@@ -8,7 +8,7 @@ use std::{
 
 use agent::agent::UserInput;
 use app_core::WorkspaceKey;
-use protocol::{ModelSelection, RpcError};
+use protocol::{ModelSelection, RedactedModelCatalog, RpcError};
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinSet,
@@ -65,13 +65,16 @@ impl Registry {
 
     pub(super) async fn invalidate_prefixes(
         &self,
-        catalog: Option<&protocol::RedactedModelCatalog>,
+        catalog: Option<&RedactedModelCatalog>,
     ) -> Result<(), RpcError> {
         let catalog = catalog.cloned().map(Arc::new);
         self.request(move |actor, reply| {
             actor.services.config_epoch.bump();
             for conversation in actor.sessions() {
                 conversation.invalidate_prefix(catalog.clone());
+            }
+            if let Some(catalog) = catalog {
+                actor.latest_catalog = Some((actor.next_sequence(), catalog));
             }
             let _ = reply.send(Ok(()));
         })
@@ -169,6 +172,7 @@ pub(super) struct RegistryActor {
     slots: HashMap<String, SessionSlot>,
     removing_workspaces: HashSet<WorkspaceKey>,
     workspace_removals: HashMap<WorkspaceKey, u64>,
+    latest_catalog: Option<(u64, Arc<RedactedModelCatalog>)>,
     sequence: u64,
     work: TrackedTasks<JobKind, Action>,
     publisher: mpsc::UnboundedSender<Publication>,
@@ -195,6 +199,7 @@ impl RegistryActor {
             slots: HashMap::new(),
             removing_workspaces: HashSet::new(),
             workspace_removals: HashMap::new(),
+            latest_catalog: None,
             sequence: 0,
             work: TrackedTasks::new(),
             publisher,
@@ -361,7 +366,13 @@ impl RegistryActor {
         self.sequence
     }
 
-    fn insert(&mut self, session: &Arc<Conversation>, workspace_key: WorkspaceKey) {
+    fn insert(&mut self, session: &Arc<Conversation>, workspace_key: WorkspaceKey, started_at: u64) {
+        // The worker may have read the previous capacity before this session could receive updates.
+        if let Some((published_at, catalog)) = &self.latest_catalog
+            && *published_at > started_at
+        {
+            session.invalidate_prefix(Some(Arc::clone(catalog)));
+        }
         let incoming = session.retained_bytes();
         self.trim_cache(None, |count, bytes| {
             count >= MAX_CACHED_SESSIONS || bytes.saturating_add(incoming) > MAX_CACHED_SESSION_BYTES
@@ -487,7 +498,7 @@ impl RegistryActor {
                     reject_waiters(waiters, session_busy);
                     return;
                 }
-                self.insert(&session, ws_key);
+                self.insert(&session, ws_key, sequence);
                 for (waiter_access, waiter) in waiters {
                     if waiter_access == WorkspaceAccess::RequireRegistered && !registered {
                         let _ = waiter.send(Err(unregistered_workspace()));
@@ -529,6 +540,7 @@ impl RegistryActor {
         let app = Arc::clone(&self.services);
         let thread_id = uuid::Uuid::now_v7();
         let id = thread_id.to_string();
+        let sequence = self.next_sequence();
         self.slots.insert(id.clone(), SessionSlot::Creating { workspace_key: key });
         self.run_job(
             JobKind::Create { session_id: id.clone() },
@@ -553,7 +565,7 @@ impl RegistryActor {
                     return;
                 }
                 let result = result.map(|session| {
-                    actor.insert(&session, WorkspaceKey::from_path(Path::new(session.cwd())));
+                    actor.insert(&session, WorkspaceKey::from_path(Path::new(session.cwd())), sequence);
                     let started = session.start_initial(input);
                     (session, started)
                 });
