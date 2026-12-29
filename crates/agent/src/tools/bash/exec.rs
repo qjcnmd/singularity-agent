@@ -151,6 +151,7 @@ impl Process {
         cwd: &Path,
         output_directory: &Path,
         output_budget: OutputBudget,
+        signal: CancellationToken,
     ) -> Result<Self, String> {
         let command_text = run.command.clone();
         let cwd = cwd.to_path_buf();
@@ -196,6 +197,10 @@ impl Process {
                 .wrap(KillOnDrop);
             #[cfg(unix)]
             wrapped.wrap(ProcessGroup::leader()).wrap(KillOnDrop);
+            // The blocking pool can queue launches past cancellation.
+            if signal.is_cancelled() {
+                return Err(ABORTED_MESSAGE.to_owned());
+            }
             let child = wrapped
                 .spawn()
                 .map_err(|error| format!("failed to spawn shell {}: {error}", shell.display()))?;

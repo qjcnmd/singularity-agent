@@ -12,6 +12,7 @@ use super::spec::RunCommand;
 use super::{BashCommand, BashTaskUpdate, BashTasks};
 use crate::session::{BackgroundTask, CommandOutputSnapshot, SessionWriter};
 use crate::test_support::{TempDir, new_test_session};
+use crate::tools::OutputBudget;
 
 #[tokio::test]
 async fn terminal_background_updates_observe_not_busy_on_exit_stop_and_drop() {
@@ -160,14 +161,14 @@ async fn run_cmd(
     cwd: &Path,
     spill_dir: &Path,
     timeout_ms: Option<u64>,
-    cancel: CancellationToken,
 ) -> (crate::tools::registry::ToolExecution, Outcome, crate::session::CommandOutputSnapshot) {
     let run = RunCommand {
         command,
         timeout_ms: timeout_ms.and_then(NonZeroU64::new),
         yield_time_ms: Some(30_000),
     };
-    let mut process = Process::spawn(&run, cwd, spill_dir, crate::tools::OutputBudget::Model)
+    let cancel = CancellationToken::new();
+    let mut process = Process::spawn(&run, cwd, spill_dir, OutputBudget::Model, cancel.clone())
         .await
         .expect("spawn bash");
     let outcome = loop {
@@ -204,8 +205,7 @@ async fn oversized_heredoc_executes_byte_exact_with_unicode_paths_and_cleans_up(
     let command = format!(
         "cat <<'EOF' > result.txt\n{payload}EOF\nprintf 'STDIN_BYTES=%s\\n' \"$(wc -c)\"\necho DONE_OK\n"
     );
-    let (execution, outcome, snapshot) =
-        Box::pin(run_cmd(command, &work_dir, &spill_dir, None, CancellationToken::new())).await;
+    let (execution, outcome, snapshot) = Box::pin(run_cmd(command, &work_dir, &spill_dir, None)).await;
 
     assert!(
         matches!(outcome, Outcome::Exited(0)) && !execution.is_error(),
@@ -233,8 +233,7 @@ async fn oversized_command_handles_crlf_nonzero_timeout_cancel_and_cleans_script
 
     let inline_cmd = format!("x='{}'; printf 'INLINE_LEN=%d\\n' ${{#x}}", "a".repeat(4000));
     assert!(inline_cmd.len() <= 4096);
-    let (exec, outcome, snap) =
-        Box::pin(run_cmd(inline_cmd, &work_dir.0, &spill_dir.0, None, CancellationToken::new())).await;
+    let (exec, outcome, snap) = Box::pin(run_cmd(inline_cmd, &work_dir.0, &spill_dir.0, None)).await;
     assert!(matches!(outcome, Outcome::Exited(0)) && !exec.is_error());
     assert!(snap.text.contains("INLINE_LEN=4000"));
 
@@ -242,27 +241,31 @@ async fn oversized_command_handles_crlf_nonzero_timeout_cancel_and_cleans_script
     let crlf_cmd = format!("{pad}cat <<'EOF'\r\nalpha\r\nbeta\r\nEOF\r\nexit 7\r\n");
     #[cfg(not(windows))]
     let crlf_cmd = format!("{pad}cat <<'EOF'\nalpha\r\nbeta\r\nEOF\nexit 7\n");
-    let (exec, outcome, snap) =
-        Box::pin(run_cmd(crlf_cmd, &work_dir.0, &spill_dir.0, None, CancellationToken::new())).await;
+    let (exec, outcome, snap) = Box::pin(run_cmd(crlf_cmd, &work_dir.0, &spill_dir.0, None)).await;
     assert!(matches!(outcome, Outcome::Exited(7)) && exec.is_error());
     assert!(snap.text.contains("alpha") && snap.text.contains("beta"));
     assert_no_leftover_scripts(&spill_dir.0);
 
     let timeout_cmd = format!("{pad}sleep 5\n");
-    let (exec, outcome, _) =
-        Box::pin(run_cmd(timeout_cmd, &work_dir.0, &spill_dir.0, Some(300), CancellationToken::new())).await;
+    let (exec, outcome, _) = Box::pin(run_cmd(timeout_cmd, &work_dir.0, &spill_dir.0, Some(300))).await;
     assert!(matches!(outcome, Outcome::Failed(_)) && exec.is_error());
     assert_no_leftover_scripts(&spill_dir.0);
 
     let cancel = CancellationToken::new();
-    let cancel_clone = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        cancel_clone.cancel();
-    });
-    let cancel_cmd = format!("{pad}sleep 5\n");
-    let (exec, outcome, _) = Box::pin(run_cmd(cancel_cmd, &work_dir.0, &spill_dir.0, None, cancel)).await;
+    let run = RunCommand {
+        command: format!("{pad}sleep 5\n"),
+        timeout_ms: None,
+        yield_time_ms: None,
+    };
+    let launch = || Process::spawn(&run, &work_dir.0, &spill_dir.0, OutputBudget::Model, cancel.clone());
+    let mut process = launch().await.expect("spawn before cancellation");
+    cancel.cancel();
+    let ProcessEvent::Finished(outcome) = process.next(&cancel).await else {
+        panic!("stopped process yielded progress");
+    };
+    let (exec, outcome, _) = process.finish(outcome).await;
     assert!(matches!(outcome, Outcome::Stopped) && exec.is_error());
+    assert!(matches!(launch().await, Err(error) if error == crate::tools::ABORTED_MESSAGE));
     assert_no_leftover_scripts(&spill_dir.0);
 }
 

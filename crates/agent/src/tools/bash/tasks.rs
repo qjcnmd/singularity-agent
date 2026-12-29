@@ -404,10 +404,11 @@ impl BashTasks {
             OutputBudget::Model => Some(run.yield_time_ms.unwrap_or(super::spec::DEFAULT_WAIT_MS)),
             OutputBudget::Sandbox { .. } => run.yield_time_ms,
         };
-        let mut process = match Process::spawn(&run, &cwd, &output_directory, output_budget).await {
-            Ok(process) => process,
-            Err(error) => return error_result(error),
-        };
+        let mut process =
+            match Process::spawn(&run, &cwd, &output_directory, output_budget, signal.clone()).await {
+                Ok(process) => process,
+                Err(error) => return error_result(error),
+            };
         if yield_ms != Some(0) {
             let mut yield_at = yield_ms.map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
             loop {
