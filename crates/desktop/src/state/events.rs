@@ -387,13 +387,10 @@ impl AppStore {
                     return false;
                 }
                 self.finish_pending(&PendingAction::SaveInstructions(key.clone()));
-                let error = result.as_ref().err().map(|err| err.message.clone());
-                self.apply_instructions(key.clone(), result);
-                self.pending.settings_completions.push(SettingsCompletion::InstructionsSaved {
-                    seq,
-                    target_key: key,
-                    error,
-                });
+                if result.is_ok() {
+                    self.pending.settings_completions.push(SettingsCompletion::InstructionsSaved);
+                }
+                self.apply_instructions(key, result);
                 true
             }
             BridgeEvent::TextFileRead { cwd, path, seq, result } => {

@@ -421,8 +421,6 @@ pub struct SettingsUi {
     pub skill_error: Option<String>,
     pub instructions_target: Option<String>,
     pub instructions_drafts: BTreeMap<Option<String>, InstructionDraft>,
-    pub instructions_loading: bool,
-    pub instructions_error: Option<String>,
     pub skill_detail_enter: EnterAnim,
     pub instructions_enter: EnterAnim,
     pub sub_dialog_enter: EnterAnim,
@@ -455,8 +453,6 @@ impl Default for SettingsUi {
             skill_error: None,
             instructions_target: None,
             instructions_drafts: BTreeMap::new(),
-            instructions_loading: false,
-            instructions_error: None,
             skill_detail_enter: EnterAnim::settled(DUR_SMOOTH),
             instructions_enter: EnterAnim::settled(DUR_FADE),
             hovered_icon: None,
@@ -530,13 +526,11 @@ impl SettingsUi {
         self.instructions_target.as_deref().map(workspace_key)
     }
 
-    pub(crate) fn sync_instruction_draft(&mut self, store: &AppStore, key: Option<String>) -> bool {
-        let Some(doc) = store.backend.instructions.get(&key) else {
-            return false;
-        };
-        self.ensure_instruction_draft(key, &doc.content);
-        self.instructions_loading = false;
-        true
+    pub(crate) fn sync_instruction_draft(&mut self, store: &AppStore) {
+        let key = self.instructions_key();
+        if let Some(doc) = store.backend.instructions.get(&key) {
+            self.ensure_instruction_draft(key, &doc.content);
+        }
     }
 
     pub fn ensure_instruction_draft(&mut self, key: Option<String>, saved_content: &str) {

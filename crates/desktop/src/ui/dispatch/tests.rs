@@ -648,14 +648,17 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
             content: "old".into(),
         },
     );
-    app.store.pending.instructions_save_seq = Some(99);
+    let global = PendingAction::SaveInstructions(None);
+    let project = PendingAction::SaveInstructions(Some(workspace_key("D:/proj")));
+    assert!(app.store.begin_pending(global.clone()));
     sync_after_state_change(&mut app);
     assert!(
-        app.store.pending.instructions_save_seq.is_some(),
+        app.store.is_pending(&global),
         "sync_instruction_draft must not prematurely clear instructions saving state"
     );
 
     let seq_global = app.store.begin_save_instructions(None);
+    assert!(app.store.begin_pending(project.clone()));
     let seq_proj = app.store.begin_save_instructions(Some("D:/proj"));
     assert!(seq_proj > seq_global);
     assert!(app.store.apply_bridge_event(
@@ -675,6 +678,9 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
         Some("global-updated")
     );
 
+    assert!(!app.store.is_pending(&global));
+    assert!(app.store.is_pending(&project));
+    assert!(app.store.begin_pending(global.clone()));
     let seq_global_2 = app.store.begin_save_instructions(None);
     assert!(seq_global_2 > seq_global);
     assert!(!app.store.apply_bridge_event(
@@ -689,6 +695,7 @@ fn settings_saves_stay_scoped_across_mcp_and_concurrent_instructions_targets() {
         None,
         Instant::now(),
     ));
+    assert!(app.store.is_pending(&global));
     assert_eq!(
         app.store.backend.instructions.get(&None).map(|d| d.content.as_str()),
         Some("global-updated")
@@ -733,7 +740,10 @@ fn settings_close_waits_for_every_save_item() {
         app.store.pending.web_search_saving = Some((1, 0));
     });
     assert_blocked("instructions reply", |app| {
-        app.store.pending.instructions_save_seq = Some(7);
+        app.store
+            .pending
+            .settings_completions
+            .push(crate::state::SettingsCompletion::InstructionsSaved);
     });
     assert_blocked("remove mcp", |app| {
         assert!(app.store.begin_pending(PendingAction::RemoveMcp("mcp-a".into())));

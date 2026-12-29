@@ -18,10 +18,8 @@ pub(super) fn open_settings_section(app: &mut DesktopApp, section: SettingsSecti
 fn fetch_settings_section(app: &mut DesktopApp, section: SettingsSection) {
     match (section, &app.bridge) {
         (SettingsSection::Instructions, bridge) => {
-            let key = app.settings.instructions_key();
-            let loaded = app.settings.sync_instruction_draft(&app.store, key);
+            app.settings.sync_instruction_draft(&app.store);
             if let Some(bridge) = bridge {
-                app.settings.instructions_loading = !loaded;
                 bridge.read_instructions(app.settings.instructions_target.clone());
             }
         }
@@ -324,8 +322,6 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
         }
         SettingsAction::RetrySkillDetail => read_selected_skill(app),
         SettingsAction::SelectInstructionsTarget(target) => {
-            app.store.pending.instructions_save_seq = None;
-            app.settings.instructions_error = None;
             app.settings.instructions_target = target;
             app.settings.instructions_enter.restart();
             fetch_settings_section(app, SettingsSection::Instructions);
@@ -337,7 +333,6 @@ pub fn handle_settings(app: &mut DesktopApp, action: SettingsAction) {
             {
                 let target = app.settings.instructions_target.clone();
                 let seq = app.store.begin_save_instructions(target.as_deref());
-                app.store.pending.instructions_save_seq = Some(seq);
                 bridge.save_instructions(target, draft.editor.text.clone(), seq);
             }
         }
@@ -353,10 +348,9 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
         app.store.select_skill(None);
     }
 
-    let current_inst_key = app.settings.instructions_key();
     if app.store.ui.settings_modal_open {
         app.settings.sync_from_store(&app.store);
-        app.settings.sync_instruction_draft(&app.store, current_inst_key.clone());
+        app.settings.sync_instruction_draft(&app.store);
         if let Some(ws) = app.store.settings_workspace() {
             if app.store.backend.skills.get(ws, Instant::now()).is_some() {
                 app.settings.skill_loading = false;
@@ -365,10 +359,6 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
                 app.settings.skill_loading = false;
                 app.settings.skill_error = Some(err.clone());
             }
-        }
-        if let Some(err) = app.store.pending.instructions_errors.get(&current_inst_key) {
-            app.settings.instructions_loading = false;
-            app.settings.instructions_error = Some(err.clone());
         }
     }
     if let Some(result) = app.store.pending.take_discovery_result()
@@ -425,16 +415,7 @@ pub(super) fn sync_settings_after_state_change(app: &mut DesktopApp) -> bool {
                     needs_context_refresh = true;
                 }
             }
-            SettingsCompletion::InstructionsSaved { seq, target_key, error } => {
-                let succeeded = error.is_none();
-                if app.store.pending.instructions_save_seq == Some(seq) && target_key == current_inst_key {
-                    app.store.pending.instructions_save_seq = None;
-                    app.settings.instructions_error = error;
-                }
-                if succeeded {
-                    needs_context_refresh = true;
-                }
-            }
+            SettingsCompletion::InstructionsSaved => needs_context_refresh = true,
         }
     }
     needs_context_refresh

@@ -99,7 +99,6 @@ pub(crate) struct PendingRequests {
     pub(crate) instructions_errors: BTreeMap<Option<String>, String>,
     pub(crate) instructions_save_req_seq: BTreeMap<Option<String>, u64>,
     pub(crate) web_search_saving: Option<(u64, u64)>,
-    pub(crate) instructions_save_seq: Option<u64>,
     pub(crate) selection_request: u64,
     pub(crate) latest_read_id: Option<u64>,
     pub(super) removed_workspace_sessions: BTreeMap<String, Vec<String>>,
@@ -154,6 +153,5 @@ impl PendingRequests {
             })
             || !self.settings_completions.is_empty()
             || self.web_search_saving.is_some()
-            || self.instructions_save_seq.is_some()
     }
 }

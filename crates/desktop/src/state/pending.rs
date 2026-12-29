@@ -65,9 +65,5 @@ pub enum SettingsCompletion {
         server_id: String,
         error: Option<String>,
     },
-    InstructionsSaved {
-        seq: u64,
-        target_key: Option<String>,
-        error: Option<String>,
-    },
+    InstructionsSaved,
 }

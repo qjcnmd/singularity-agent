@@ -3,9 +3,9 @@ use rune::{Color, Cursor, El, TextEdit, TextStyle, col, el, row, text};
 use rune_kit::{Kit, TextArea, TextInput};
 
 use crate::icons::{ARROW_LEFT, CHEVRON_RIGHT, REFRESH_CW, SEARCH, lucide};
-use crate::state::AppStore;
 use crate::state::copy::workspace_name;
 use crate::state::workspace::{SkillDetail, workspace_key};
+use crate::state::{AppStore, PendingAction};
 use crate::theme::{RADIUS_LG, RADIUS_PILL, RADIUS_SM, ThemeTokens, apply_shadows, color_mix_srgb};
 use crate::ui::CachedTheme;
 
@@ -284,12 +284,13 @@ pub(crate) fn instructions_section_view<S: 'static>(
         &fallback
     };
     let dirty = saved.is_some_and(|d| draft.text != d.content);
-    let saving = store.pending.instructions_save_seq.is_some();
+    let saving = store.is_pending(&PendingAction::SaveInstructions(lookup.clone()));
+    let error = store.pending.instructions_errors.get(&lookup);
     let editor = TextArea::new(draft)
         .label("自定义指令内容")
         .plain()
         .return_inserts_newline(true)
-        .disabled(saved.is_none() || ui.instructions_loading)
+        .disabled(saved.is_none())
         .rows(20)
         .max_height(340.0)
         .scroll_bar(true)
@@ -297,14 +298,14 @@ pub(crate) fn instructions_section_view<S: 'static>(
         .build(kit)
         .w_full();
 
-    let inst_path = saved.map_or(if ui.instructions_loading { "" } else { "—" }, |d| d.path.as_str());
+    let inst_path = saved.map_or(if error.is_some() { "—" } else { "" }, |d| d.path.as_str());
     let mut path_el =
         text(inst_path).font(TextStyle::new(11.5, 400.0).mono()).color(tokens.ink_soft).truncate();
     if let Some(doc) = saved {
         path_el = path_el.help_when_truncated(doc.path.as_str());
     }
     let mut card = col().w_full().min_w(0.0).px(14.0).py(12.0).gap(12.0).child(path_el);
-    if let Some(ref err) = ui.instructions_error {
+    if let Some(err) = error {
         card = card.child(
             col()
                 .w_full()
@@ -316,7 +317,7 @@ pub(crate) fn instructions_section_view<S: 'static>(
         .child(editor)
         .child(row().w_full().center_y().child(el().grow(1.0)).child(primary_button(
             "保存",
-            !dirty || saving || ui.instructions_loading,
+            !dirty || saving,
             tokens,
             move |s| on_action(s, SettingsAction::SaveInstructions),
         )));
