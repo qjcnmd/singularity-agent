@@ -79,7 +79,7 @@ function Remove-DirWithRetry([string]$DirPath) {
 function Inspect-SameNameProcesses([string]$NormalizedTarget) {
     $targetFileName = [System.IO.Path]::GetFileName($NormalizedTarget)
     $targetBaseName = [System.IO.Path]::GetFileNameWithoutExtension($NormalizedTarget)
-    $escapedName = $targetFileName.Replace("'", "''")
+    $escapedName = $targetFileName.Replace("'", "\'")
 
     $candidates = [System.Collections.Generic.HashSet[int]]::new()
     try {

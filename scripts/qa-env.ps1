@@ -355,7 +355,7 @@ function Invoke-Launch {
             throw "Timed out waiting for [desktop-ready] in $logPath."
         }
         $pipeNote = if ($inspectPipe) { " inspectPipe=$inspectPipe" } else { '' }
-        Write-Host "QA_READY sessionName=$sessionName pid=$($proc.Id) qaRoot=$($state.qaRoot) gitHead=$(Get-Prop $state 'gitHead')$pipeNote"
+        Write-Host "QA_READY sessionName=$sessionName pid=$($state.pid) qaRoot=$($state.qaRoot) gitHead=$(Get-Prop $state 'gitHead')$pipeNote"
         if ($BatchFile) { Invoke-Inspect }
         $proc.WaitForExit()
         $exitCode = $proc.ExitCode
@@ -370,7 +370,7 @@ function Invoke-Launch {
     }
     Write-Host "QA_EXITED sessionName=$sessionName pid=$($state.pid) exitCode=$exitCode"
     if ($exitCode -ne 0) {
-        throw "QA desktop process $($proc.Id) exited with non-zero code $exitCode."
+        throw "QA desktop process $($state.pid) exited with non-zero code $exitCode."
     }
 }
 
